@@ -45,17 +45,39 @@ if (!(swState.keys.length === 1 && /^phonekeeb-b\d+$/.test(swState.keys[0]))) {
 }
 if (swState.entries < 15) failures.push(`precache has only ${swState.entries} entries`);
 
-// 2. Offline launch: the cut network forces every request to the cache.
+// 2. Offline launch: the cut network forces every request to the cache,
+// including words-ext-en.js and words-ext-cs.js (Bug 10).
 await page.context().setOffline(true);
 await page.reload();
 try {
   await appAlive();
+  await page.waitForSelector('body[data-ext-words="1"]', { timeout: 10000 });
+  const hud = await page.locator('#hud').textContent();
+  if (hud.includes('ext:')) failures.push(`offline ext error in HUD: ${hud}`);
 } catch {
-  failures.push('app did not load offline');
+  failures.push('app or extension wordlists did not load offline');
 }
 
-// 3. Force update (online again): nukes caches, reloads, app comes back.
+// 3. Back online: bench.html cold-fetch queries (?bench=) bypass the SW
+// cache without polluting it (Bug 10).
 await page.context().setOffline(false);
+await page.goto(`${URL}/bench.html`);
+await page.click('#run');
+await page.waitForFunction(
+  () => document.getElementById('status')?.textContent === 'done',
+  null, { timeout: 30000 },
+);
+const benchCacheClean = await page.evaluate(async () => {
+  const keys = await caches.keys();
+  const cache = await caches.open(keys[0]);
+  const urls = (await cache.keys()).map((r) => r.url);
+  return !urls.some((u) => u.includes('bench='));
+});
+if (!benchCacheClean) failures.push('bench cold-fetch query polluted SW cache');
+
+// 4. Force update (online): nukes caches, reloads, app comes back.
+await page.goto(URL);
+await appAlive();
 await page.click('#settingsToggle');
 await Promise.all([page.waitForNavigation(), page.click('#forceReload')]);
 try {

@@ -198,6 +198,67 @@ check('the keyboard does not clobber the edit when it saves',
   survives.blocked.includes('kolodej') && !('kolodej' in survives.uni),
   JSON.stringify(survives.blocked));
 
+// --- 8. Bug 1, Bug 4, Bug 9: ext-aware typos, forget, cased pins, validation & merge ---
+
+const store2 = {
+  v: 2,
+  day: day(today),
+  uni: { dalším: 2, pracovala: 1, playlist: 2, teh: 2, thsi: 1 },
+  seen: {
+    dalším: day(today), pracovala: day(today), playlist: day(today),
+    teh: day(today), thsi: day(today),
+  },
+  bi: {},
+  tri: {},
+  blocked: [],
+  pinned: [],
+  log: [],
+};
+await page.evaluate((s) => localStorage.setItem('phonekeeb.personal', JSON.stringify(s)), store2);
+await page.goto(URL + '/dictionary.html');
+await page.click('#tabs .chip:has-text("Words")');
+await page.click('#filters .chip:has-text("Typos")');
+const sus2 = await page.locator('.row .label').allTextContents();
+check('valid EN/CS extension words are never flagged as typos',
+  sus2.slice().sort().join(',') === 'teh,thsi', sus2.join(','));
+
+await page.click('.actions.bulk button:has-text("Delete all 2")');
+const statsAfterBulk = await page.locator('#stats').textContent();
+check('bulk typo cleanup forgets words without blocking them',
+  statsAfterBulk.includes('3 words') && !statsAfterBulk.includes('blocked'),
+  statsAfterBulk);
+
+await page.click('#filters .chip:has-text("All")');
+await page.fill('#search', 'iPhone');
+await page.click('.actions button:has-text("Add \\"iPhone\\"")');
+await page.fill('#search', '');
+const wordsAfterPin = await page.locator('.row .label').allTextContents();
+check('adding a cased word preserves its exact uppercase',
+  wordsAfterPin.includes('iPhone') && !wordsAfterPin.includes('iphone'),
+  wordsAfterPin.join(','));
+
+await page.click('#dataToggle');
+await page.click('#dataPanel details summary');
+await page.fill('#raw', '{"v":2,"bi":{"bad space":{"ok":1}}}');
+await page.click('#rawApply');
+check('raw store apply rejects space-injected bigram keys',
+  (await page.locator('#rawMsg').textContent()).startsWith('Invalid store:'),
+  await page.locator('#rawMsg').textContent());
+
+await page.fill('#raw', JSON.stringify({ v: 2, uni: { playlist: 3, noveslovo: 2 } }));
+await page.click('#rawMerge');
+check('raw store merge succeeds',
+  (await page.locator('#rawMsg').textContent()) === 'Merged.',
+  await page.locator('#rawMsg').textContent());
+await page.waitForTimeout(400);
+const mergedStore = await page.evaluate(() => JSON.parse(localStorage.getItem('phonekeeb.personal')));
+check('merge sums counts and preserves existing pinned words',
+  mergedStore.uni.playlist === 5
+    && mergedStore.uni.noveslovo === 2
+    && mergedStore.uni['dalším'] === 2
+    && mergedStore.pinned.includes('iPhone'),
+  JSON.stringify(mergedStore));
+
 check('no page errors anywhere', errors.length === 0, errors.join('; '));
 
 console.log(failures ? `\n${failures} FAILED` : '\nall passed');

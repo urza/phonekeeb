@@ -16,6 +16,10 @@ import { BIGRAMS as BCS } from './bigrams-cs.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (text) => { $('status').textContent = text; };
+const BUILD = new URL(import.meta.url).searchParams.get('v') ?? '';
+// Bypass both the SW precache (sw.js checks ?bench=) and the ES module
+// cache so every run measures a genuine cold network fetch + parse.
+const coldImport = (specifier, stamp) => import(`${specifier}?v=${BUILD}&bench=${stamp}`);
 // One frame between phases, so the status line paints before the next
 // phase blocks the main thread.
 const frame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r)));
@@ -156,10 +160,11 @@ async function run() {
     + coreRows.map((r) => `  prefix ${r.len}: mean ${ms(r.mean)} worst10 ${ms(r.max)}\n`).join(''));
 
   await frame();
+  const stamp = Date.now();
   t = performance.now();
   const [xen, xcs] = await step('fetching the extension tier, 3.4 MB', Promise.all([
-    import('./words-ext-en.js'),
-    import('./words-ext-cs.js'),
+    coldImport('./words-ext-en.js', stamp),
+    coldImport('./words-ext-cs.js', stamp),
   ]));
   const fetchMs = performance.now() - t;
   t = performance.now();
@@ -180,8 +185,8 @@ async function run() {
   await frame();
   t = performance.now();
   const [ten, tcs] = await step('fetching the trigram tables, 8.7 MB', Promise.all([
-    import('./trigrams-en.js'),
-    import('./trigrams-cs.js'),
+    coldImport('./trigrams-en.js', stamp),
+    coldImport('./trigrams-cs.js', stamp),
   ]));
   mark('attaching the trigram tables');
   await frame();
