@@ -11,20 +11,19 @@
 // vocabulary is measured on its own words, not on English-only ones.
 
 import { Predictor } from '../prediction.js';
-import { BIGRAMS as BEN } from '../bigrams-en.js';
-import { BIGRAMS as BCS } from '../bigrams-cs.js';
-import { TRIGRAMS as TEN } from '../trigrams-en.js';
-import { TRIGRAMS as TCS } from '../trigrams-cs.js';
-import { WORDS, WORDS_EXT, WORDS_DIR } from './load-words.mjs';
+import { WORDS, WORDS_EXT, BIGRAMS, TRIGRAMS, WORDS_DIR } from './load-words.mjs';
 
 const t0 = performance.now();
 const predictor = new Predictor([
-  { id: 'en', words: WORDS.en, bigrams: BEN, trigrams: TEN },
-  { id: 'cs', words: WORDS.cs, bigrams: BCS, trigrams: TCS },
+  { id: 'en', words: WORDS.en, bigrams: BIGRAMS.en, trigrams: TRIGRAMS.en },
+  { id: 'cs', words: WORDS.cs, bigrams: BIGRAMS.cs, trigrams: TRIGRAMS.cs },
 ]);
+const coreBuildMs = performance.now() - t0;
+const tAdd = performance.now();
 predictor.addWords('en', WORDS_EXT.en);
 predictor.addWords('cs', WORDS_EXT.cs);
-const buildMs = performance.now() - t0;
+const addMs = performance.now() - tAdd;
+const buildMs = coreBuildMs + addMs;
 
 // A keystroke sample that matches how the strip is really asked:
 // mostly short prefixes, some empty (next-word), a few long ones.
@@ -64,8 +63,9 @@ const mean = (times.reduce((a, b) => a + b, 0) / times.length).toFixed(2);
 const entries = WORDS.en.length + WORDS.cs.length
   + WORDS_EXT.en.length + WORDS_EXT.cs.length;
 console.log(`${WORDS_DIR}`);
-console.log(`  entries ${entries}, build ${buildMs.toFixed(0)} ms, `
-  + `heap ${(process.memoryUsage().heapUsed / 1e6).toFixed(0)} MB`);
+console.log(`  entries ${entries}, build ${buildMs.toFixed(1)} ms `
+  + `(core ${coreBuildMs.toFixed(1)} ms + addWords ${addMs.toFixed(1)} ms), `
+  + `heap ${(process.memoryUsage().heapUsed / 1e6).toFixed(1)} MB`);
 console.log(`  predict over ${times.length} keystrokes: `
   + `mean ${mean} ms, p50 ${at(0.5)}, p95 ${at(0.95)}, p99 ${at(0.99)}, `
   + `max ${times[times.length - 1].toFixed(2)}`);
@@ -73,7 +73,8 @@ console.log(`  predict over ${times.length} keystrokes: `
 // has no prefix to narrow the scan with, so it is the expensive shape.
 for (const len of [...byLen.keys()].sort()) {
   const ts = byLen.get(len).sort((a, b) => a - b);
-  const m = (ts.reduce((a, b) => a + b, 0) / ts.length).toFixed(2);
+  const m = (ts.reduce((a, b) => a + b, 0) / ts.length).toFixed(3);
   console.log(`    prefix ${len}: n=${String(ts.length).padStart(4)} `
-    + `mean ${m} ms, p95 ${ts[Math.floor(ts.length * 0.95)].toFixed(2)}`);
+    + `mean ${m} ms, p95 ${ts[Math.floor(ts.length * 0.95)].toFixed(2)}, `
+    + `max ${ts[ts.length - 1].toFixed(2)}`);
 }

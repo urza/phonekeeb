@@ -163,13 +163,14 @@ that file before design work.
   `git status` and `git log --oneline -3` before every commit and treat
   anything unexpected as someone else's work: leave it unstaged, read it in
   case it is meant as input, and say so in the reply.
-- Before each push that touches JS or CSS, bump every `?v=` number in
-  `index.html` and `cards.html`, plus the `BUILD` constant in `sw.js`,
-  to the same next value (grep for `?v=`). GitHub Pages caches assets
-  for 10 minutes and phones have no hard refresh; without the bump a
-  phone can mix modules from two pushes, and without the `sw.js` bump
-  installed phones never fetch the new build. The loaded build number
-  shows in the HUD as `bN`.
+- Before each push that touches JS or CSS, bump every `?v=` number across
+  all five HTML pages (`index.html`, `cards.html`, `game.html`,
+  `dictionary.html`, and `bench.html`), plus the `BUILD` constant in
+  `sw.js`, to the same next value (grep for `?v=`). GitHub Pages caches
+  assets for 10 minutes and phones have no hard refresh; without the
+  bump a phone can mix modules from two pushes, and without the `sw.js`
+  bump installed phones never fetch the new build. The loaded build
+  number shows in the HUD as `bN`.
 - Verify visual changes with a Playwright screenshot before pushing.
 
 ## Research notes: how the original 8pen worked

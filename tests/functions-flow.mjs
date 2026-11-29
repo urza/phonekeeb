@@ -174,6 +174,49 @@ await page.evaluate(() => {
 await page.click('#copyText');
 await expectClipboard('selection copy copies only the selection', 'h');
 
+// --- Bug 7: pointercancel cleans up decoder, trail, and hold-glide ---
+await page.evaluate(() => document.getSelection()?.removeAllRanges());
+await page.click('#clearText');
+// Re-read wheel coordinates in case layout settled.
+const box2 = await page.locator('#stage').boundingBox();
+const [wx2, wy2] = (await page.locator('#stage').getAttribute('data-center')).split(',').map(Number);
+const cx2 = box2.x + wx2;
+const cy2 = box2.y + wy2;
+const r2 = Math.min(box2.width, box2.height) * 0.35;
+
+// 1. Mid-stroke letter gesture interrupted by pointercancel.
+await page.mouse.move(cx2, cy2);
+await page.mouse.down();
+await page.mouse.move(cx2, cy2 + r2, { steps: 4 });
+await page.mouse.move(cx2 - r2, cy2, { steps: 4 });
+await page.evaluate(() => {
+  document.getElementById('stage').dispatchEvent(
+    new PointerEvent('pointercancel', { bubbles: true, pointerId: 1 }),
+  );
+});
+await page.mouse.up();
+const hudAfterCancel = await page.locator('#hud').textContent();
+const cancelResetOk = hudAfterCancel.startsWith('state:idle');
+console.log(cancelResetOk ? 'PASS' : 'FAIL', 'pointercancel resets decoder state', cancelResetOk ? '' : hudAfterCancel);
+if (!cancelResetOk) failures++;
+await expectOutput('pointercancel mid-stroke commits nothing', '(draw from the center)');
+
+// 2. East hold-glide delete interrupted by pointercancel restores deleted text.
+await strokeH();
+await strokeE();
+await expectOutput('setup before canceled glide', 'he');
+await page.mouse.move(cx2 + r2, cy2);
+await page.mouse.down();
+await page.mouse.move(cx2 + r2 - 50, cy2, { steps: 5 });
+await expectOutput('live East glide deleted text before cancel', '(draw from the center)');
+await page.evaluate(() => {
+  document.getElementById('stage').dispatchEvent(
+    new PointerEvent('pointercancel', { bubbles: true, pointerId: 1 }),
+  );
+});
+await page.mouse.up();
+await expectOutput('pointercancel restores East glide deleted text', 'he');
+
 await page.screenshot({ path: process.env.SHOT ?? '/tmp/functions-flow.png' });
 await browser.close();
 process.exit(failures ? 1 : 0);

@@ -6,7 +6,7 @@
 // (tata -> táta), apostrophe restoration (its -> it's, the prediction
 // game's miss), typo tolerance, and the verbatim chip.
 
-import { Predictor, stripDiacritics, matchKey } from '../prediction.js';
+import { Predictor, PersonalModel, applyPrefixCase, stripDiacritics, matchKey } from '../prediction.js';
 import { WORDS as WORDS_EN } from '../words-en.js';
 import { WORDS as WORDS_CS } from '../words-cs.js';
 import { BIGRAMS as BIGRAMS_EN } from '../bigrams-en.js';
@@ -23,8 +23,12 @@ const p = new Predictor([
   { id: 'cs', words: WORDS_CS, bigrams: BIGRAMS_CS },
 ]);
 
-check('matchKey folds diacritics and apostrophes',
-  matchKey("don't") === 'dont' && stripDiacritics('řekl') === 'rekl');
+check('matchKey folds diacritics, apostrophes, and clitic hyphens',
+  matchKey("don't") === 'dont'
+    && matchKey('je-li') === 'jeli'
+    && matchKey('není-li') === 'nenili'
+    && matchKey('chcete-li') === 'chceteli'
+    && stripDiacritics('řekl') === 'rekl');
 
 // Diacritics restoration: a fully typed base-letter word offers its
 // accented form first.
@@ -119,5 +123,82 @@ const zapla = p.predict('zapla', 20,
   { prev: 'a', prev2: 'vykoupat', recent: ['se', 'šla', 'vykoupat', 'a'] });
 check('ext cs: zapla reaches zaplavat',
   zapla.includes('zaplavat'), JSON.stringify(zapla));
+
+// --- Bug 4: lowercase defaults, prefix-case transfer, pinned casing --
+check('lowercase prefix keeps dictionary lowercase',
+  p.predict('cau', 5).includes('čau') && !p.predict('cau', 5).includes('Čau')
+    && p.predict('im', 5)[0] === "i'm",
+  JSON.stringify([p.predict('cau', 3), p.predict('im', 3)]));
+check('leading-capital prefix capitalizes accented Czech and contractions',
+  p.predict('Cau', 5).includes('Čau')
+    && p.predict('Cau', 5, { recent: ['ahoj'] })[0] === 'Čau'
+    && p.predict('Im', 5)[0] === "I'm"
+    && p.predict('Rek', 5).some((w) => w.startsWith('Řek'))
+    && p.predict('Skol', 5).some((w) => w.startsWith('Škol')),
+  JSON.stringify([p.predict('Cau', 3), p.predict('Im', 3), p.predict('Rek', 3)]));
+check('single uppercase letter uses title case, not all-caps',
+  applyPrefixCase('čau', 'C') === 'Čau' && applyPrefixCase("i'm", 'I') === "I'm");
+check('all-caps prefix of 2+ letters uppercases whole suggestion',
+  p.predict('CAU', 5).includes('ČAU') && p.predict('IM', 5)[0] === "I'M",
+  JSON.stringify([p.predict('CAU', 3), p.predict('IM', 3)]));
+
+const casedPersonal = new PersonalModel(null);
+casedPersonal.pin('OSN');
+casedPersonal.pin('iPhone');
+casedPersonal.pin('OpenAI');
+casedPersonal.learn('iPhone', { prev: 'my' });
+casedPersonal.learn('iPhone', { prev: 'my' });
+p.setPersonal(casedPersonal);
+const osnStrip = p.predict('osn', 6);
+check('pinned OSN keeps uppercase on lowercase prefix without lowercase twin',
+  osnStrip.includes('OSN') && !osnStrip.includes('osn'), JSON.stringify(osnStrip));
+const iphStrip = p.predict('iph', 6);
+check('pinned iPhone keeps mixed case on lowercase prefix without lowercase twin',
+  iphStrip[0] === 'iPhone' && !iphStrip.includes('iphone'), JSON.stringify(iphStrip));
+check('pinned iPhone keeps mixed case on leading-capital prefix',
+  p.predict('Iph', 6)[0] === 'iPhone', JSON.stringify(p.predict('Iph', 6)));
+check('pinned iPhone uppercases on all-caps prefix',
+  p.predict('IPH', 6)[0] === 'IPHONE', JSON.stringify(p.predict('IPH', 6)));
+check('pinned ext word iPhone surfaces on empty-prefix bigram context',
+  p.predict('', 6, { prev: 'my', recent: ['my'] }).includes('iPhone'),
+  JSON.stringify(p.predict('', 6, { prev: 'my', recent: ['my'] })));
+check('pinned OOV OpenAI matches lowercase prefix',
+  p.predict('opena', 6)[0] === 'OpenAI', JSON.stringify(p.predict('opena', 6)));
+p.setPersonal(null);
+
+// --- predictWithScores() helper & DOM-free contract ------------------
+const scoredDe = p.predictWithScores('dekuji', 5);
+check('predictWithScores matches predict word order',
+  JSON.stringify(scoredDe.map((c) => c.word)) === JSON.stringify(p.predict('dekuji', 5)));
+check('predictWithScores exposes calibrated prob on unambiguous restoration',
+  scoredDe[0]?.word === 'děkuji' && scoredDe[0].prob > 0.9 && scoredDe[0].score > 0
+    && scoredDe[0].typo === false && scoredDe[0].verbatim === false,
+  JSON.stringify(scoredDe));
+const scoredTypo = p.predictWithScores('hwllo', 5);
+check('predictWithScores marks typo and verbatim entries',
+  scoredTypo[0]?.word === 'hello' && scoredTypo[0].typo === true
+    && scoredTypo.some((c) => c.word === 'hwllo' && c.verbatim === true && c.prob === 0),
+  JSON.stringify(scoredTypo));
+check('predictWithScores handles zero limit safely',
+  p.predictWithScores('hel', 0).length === 0);
+
+// --- Step 2: clitic matching + columnar ext indexing equivalence ------
+const cliticPred = new Predictor([
+  { id: 'cs', words: [['je', 1000], ['jeli', 80], ['chcete', 200]], bigrams: {} },
+]);
+cliticPred.addWords('cs', [['je-li', 40], ['chcete-li', 25], ['není-li', 15]]);
+check('gesture-typed jeli and chceteli match hyphenated Czech -li clitics',
+  cliticPred.predict('jeli', 5).includes('je-li')
+    && cliticPred.predict('chceteli', 5)[0] === 'chcete-li'
+    && cliticPred.predict('nenili', 5)[0] === 'není-li'
+    && cliticPred.predict('Jeli', 5).includes('Je-li'),
+  JSON.stringify([cliticPred.predict('jeli', 5), cliticPred.predict('chceteli', 5)]));
+
+const predSource = await (await import('node:fs/promises')).readFile(
+  new URL('../prediction.js', import.meta.url), 'utf8',
+);
+const predCode = predSource.replace(/^\s*\/\/.*$/gm, '');
+check('prediction.js stays DOM-free and wheel-free',
+  !/\b(?:document|window|navigator|localStorage|HTMLElement|GestureDecoder)\b/.test(predCode));
 
 process.exit(failures ? 1 : 0);
