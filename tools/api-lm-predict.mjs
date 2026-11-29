@@ -73,7 +73,7 @@ const EDGE_PUNCT = new Set('.,!?;:"()«»„“”…‘’\'–—-');
 
 const stripDiacritics = (w) => w.normalize('NFD').replace(/\p{M}/gu, '');
 // prediction.js matchKey(), repeated here to keep this file dependency-free.
-const matchKey = (w) => stripDiacritics(w).replace(/'/g, '');
+const matchKey = (w) => stripDiacritics(w).toLowerCase().replace(/['’-]/g, '');
 
 // ------------------------------------------------------------------- client
 

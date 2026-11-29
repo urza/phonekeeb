@@ -120,16 +120,16 @@ window.addEventListener('pageshow', (e) => {
 function maybeLearnCommittedWord() {
   if (!learnEnabled) return;
   const before = typedText.slice(0, caret);
-  const m = before.match(/([\p{L}'’]+)[^\p{L}'’]$/u);
+  const m = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*)[^\p{L}'’-]$/u);
   if (!m || m[1].length > 24) return;
   const rest = before.slice(0, -m[1].length - 1);
   if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn();
   const canon = (w) => (personal.pinned.has(w) ? w : w.toLowerCase());
-  const prevRaw = rest.match(/([\p{L}'’]+) *$/u)?.[1] ?? null;
+  const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
   // The word before prev, only when spaces alone separate all three.
   // Same rule renderSuggestions uses to address the trigram tables, so
   // the personal trigrams are learned under the context that reads them.
-  const prev2Raw = rest.match(/([\p{L}'’]+) +[\p{L}'’]+ *$/u)?.[1] ?? null;
+  const prev2Raw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? null;
   const prev = prevRaw ? canon(prevRaw) : null;
   const prev2 = prev2Raw ? canon(prev2Raw) : null;
   const atStart = /(?:^|\n)\s*$/.test(rest);
@@ -380,11 +380,11 @@ function deleteBeforeCaret(n) {
 
 // The prediction prefix is derived from the text, not accumulated:
 // deletes, caret moves, and glide edits would all have to maintain an
-// accumulator. Letters and in-word apostrophes only, so punctuation
-// still ends the word (the word lists keep real apostrophes; see
-// word-prediction-research.md).
+// accumulator. Letters, in-word apostrophes, and internal hyphens
+// (Czech "-li" clitics such as "je-li") continue a word; standalone
+// punctuation ends it.
 function syncCurrentWord() {
-  currentWord = typedText.slice(0, caret).match(/[\p{L}'’]*$/u)[0];
+  currentWord = typedText.slice(0, caret).match(/(?:[\p{L}'’]+(?:-[\p{L}'’]*)*)?$/u)[0];
 }
 
 // Double-tap-the-center writes a period, the standard phone
@@ -460,11 +460,11 @@ function renderSuggestions() {
   // resets it. The language posterior reads further back: the last few
   // words regardless of punctuation.
   const before = typedText.slice(0, caret - currentWord.length);
-  const prev = before.match(/([\p{L}'’]+) *$/u)?.[1] ?? '';
+  const prev = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? '';
   // The word before prev, only when spaces alone separate all three:
   // it addresses the trigram tables.
-  const prev2 = before.match(/([\p{L}'’]+) +[\p{L}'’]+ *$/u)?.[1] ?? '';
-  const recent = before.match(/[\p{L}'’]+/gu)?.slice(-8) ?? [];
+  const prev2 = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? '';
+  const recent = before.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8) ?? [];
   // Start of a message or line: the personal model's SENT_START
   // bigrams predict first words there.
   const start = /(?:^|\n)\s*$/.test(before);
@@ -537,9 +537,9 @@ suggestionsEl.addEventListener('click', (e) => {
   chipPointerId = null;
   suggestionsDirty = false;
   // Replace the whole word around the caret, not only the prefix the
-  // prediction matched on: correcting "wh|ot" via "what" must not
-  // leave "ot" behind. Same character class as syncCurrentWord.
-  const tail = typedText.slice(caret).match(/^[\p{L}'’]*/u)[0];
+  // prediction matched on: correcting "wh|ot" via "what" or "je|-li" via
+  // "je-li" must not leave the word tail behind.
+  const tail = typedText.slice(caret).match(/^[\p{L}'’-]*/u)[0];
   const word = applyPrefixCase(rawWord, currentWord || tail);
   const start = caret - currentWord.length;
   if (pendingLearn && start <= pendingLearn.end) pendingLearn = null;

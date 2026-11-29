@@ -23,8 +23,12 @@ const p = new Predictor([
   { id: 'cs', words: WORDS_CS, bigrams: BIGRAMS_CS },
 ]);
 
-check('matchKey folds diacritics and apostrophes',
-  matchKey("don't") === 'dont' && stripDiacritics('řekl') === 'rekl');
+check('matchKey folds diacritics, apostrophes, and clitic hyphens',
+  matchKey("don't") === 'dont'
+    && matchKey('je-li') === 'jeli'
+    && matchKey('není-li') === 'nenili'
+    && matchKey('chcete-li') === 'chceteli'
+    && stripDiacritics('řekl') === 'rekl');
 
 // Diacritics restoration: a fully typed base-letter word offers its
 // accented form first.
@@ -177,6 +181,18 @@ check('predictWithScores marks typo and verbatim entries',
   JSON.stringify(scoredTypo));
 check('predictWithScores handles zero limit safely',
   p.predictWithScores('hel', 0).length === 0);
+
+// --- Step 2: clitic matching + columnar ext indexing equivalence ------
+const cliticPred = new Predictor([
+  { id: 'cs', words: [['je', 1000], ['jeli', 80], ['chcete', 200]], bigrams: {} },
+]);
+cliticPred.addWords('cs', [['je-li', 40], ['chcete-li', 25], ['není-li', 15]]);
+check('gesture-typed jeli and chceteli match hyphenated Czech -li clitics',
+  cliticPred.predict('jeli', 5).includes('je-li')
+    && cliticPred.predict('chceteli', 5)[0] === 'chcete-li'
+    && cliticPred.predict('nenili', 5)[0] === 'není-li'
+    && cliticPred.predict('Jeli', 5).includes('Je-li'),
+  JSON.stringify([cliticPred.predict('jeli', 5), cliticPred.predict('chceteli', 5)]));
 
 const predSource = await (await import('node:fs/promises')).readFile(
   new URL('../prediction.js', import.meta.url), 'utf8',

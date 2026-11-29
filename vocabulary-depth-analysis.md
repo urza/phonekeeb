@@ -313,20 +313,26 @@ carries. Czech at 40000 was too shallow by a wide margin. 150000 covers
 a later need appears, going deeper is defensible. There is no reason to
 do it yet.
 
-Byte cost, measured on the files that ship. The core tier is eager, the
-ext tier is lazy-loaded after first paint:
+Byte cost, measured on the files that ship (updated 2026-11-29 after
+replacing `aspell` with Automattic Harper v3.3.0 for English and
+LibreOffice `hunspell cs_CZ` 25.2 for Czech, adding columnar 1/2/3/4-letter
+extension indexing, and sweeping web depth to `75000` EN and `400000` CS):
 
 | file | entries | raw | gzip |
 |---|---|---|---|
-| `words-en.js` | 3000 | 50 KiB | 21 KiB |
-| `words-ext-en.js` | 47000 | 783 KiB | 262 KiB |
-| `words-cs.js` | 3000 | 53 KiB | 21 KiB |
-| `words-ext-cs.js` | 147000 | 2637 KiB | 836 KiB |
+| `words-en.js` | 3000 | 51 KiB | 21 KiB |
+| `words-ext-en.js` | 72000 | 1201 KiB | 389 KiB |
+| `words-cs.js` | 3000 | 54 KiB | 22 KiB |
+| `words-ext-cs.js` | 397000 | 7191 KiB | 2222 KiB |
 
-The extension tier is lazy-loaded after first paint, so the cost is
-bandwidth and memory, not time to first keystroke. The size choice needs
-`tools/bench-predict.mjs` numbers next to these; this note answers only
-the quality half.
+With exact-lowercase Harper gating past rank 10000, English saturates
+around `75000` words (`100000` adds `104 KiB` gzipped for `+0.00pp` KSS).
+With LibreOffice `hunspell cs_CZ` 25.2 + `CS_COLLOQ` + `-li` clitics +
+diacritic-line ranking, Czech stays clean through `400000` words
+(`OOV 5.93% -> 5.14%`, `KSS@6 +0.35pp`, 95% CI `[+0.19pp, +0.53pp]`,
+reaching `zebřička`, `železnička`, and `predikční` while rejecting all
+stripped ASCII non-words), and `tools/bench-predict.mjs` runs at
+`0.22 ms` mean / `1.82 ms` max per keystroke across all 475000 entries.
 
 ## Two junk classes that no depth cut removes
 

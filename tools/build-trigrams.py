@@ -69,14 +69,14 @@ def discount(counts):
 
 def each_token_run(dump_path, vocab):
     """Yields runs of adjacent in-vocabulary tokens, holdout skipped."""
-    opener = gzip.open if str(dump_path).endswith('.gz') else open
-    f = opener(dump_path, 'rt', encoding='utf-8', errors='replace')
-    try:
+    with bw.open_dump(dump_path) as f:
         run = []
         for idx, line in enumerate(f):
             if idx % HOLDOUT_MOD == 0:
                 continue  # held out for the eval harness
-            line = line.lower().replace('’', "'")
+            line = line.lower()
+            if '’' in line:
+                line = line.replace('’', "'")
             if '{' in line:
                 line = bw.ASS_TAGS.sub(' ', line)
             if "'" in line:
@@ -102,10 +102,6 @@ def each_token_run(dump_path, vocab):
             if run:
                 yield run
                 run = []
-    except EOFError:
-        pass  # range-truncated gzip: keep everything read so far
-    finally:
-        f.close()
 
 
 def main():

@@ -23,20 +23,26 @@ list, a pinned list, and the last 500 committed words. `dictionary.html`
 makes all of it readable and editable, including a review queue for
 learned typos.
 
-Measured on held-out subtitles, strip of 6, core-vocabulary pairs
-(hit@1 / hit@3), re-run 2026-08-30 after the vocabulary rebuild:
+Measured on held-out subtitles (400 MiB corpus prefix), strip of 6,
+core-vocabulary pairs (hit@1 / hit@3), re-run 2026-11-29 after the
+Harper + Hunspell `cs_CZ` spellcheck upgrade, core n-gram regeneration,
+and `75k` EN / `400k` CS extension depth expansion:
 
 | Mode | EN | CS |
 |---|---|---|
-| next-word | 22.0 / 37.3 | 20.0 / 33.8 |
-| 2-letter prefix | 65.6 / 78.9 | 60.5 / 73.9 |
-| corrupted prefix | 38.4 / 53.4 | 33.5 / 47.6 |
+| next-word | 21.1 / 36.9 | 20.0 / 33.6 |
+| 2-letter prefix | 64.2 / 77.3 | 59.9 / 74.7 |
+| corrupted prefix | 36.3 / 51.7 | 32.5 / 46.8 |
 
-Token coverage is the number the rebuild moved: **97.7% EN and 93.9% CS**
-of held-out running text, from 96.6% and 91.0%. Every hit@1 above rose
-with it; the two corrupted-prefix hit@3 cells fell 2pp, because a bigger
-vocabulary means more words match a corrupted prefix exactly and crowd
-the typo hypotheses out of slots 2 and 3.
+Held-out token coverage on the 400 MiB slice now stands at **97.64% EN
+and 94.86% CS** (`OOV 2.36%` EN after blocking tail surname and OCR
+leaks past rank 10000, and `OOV 5.14%` CS, down from `5.54%` at 150k
+while eliminating all 23 top-15k stripped ASCII non-word leaks such as
+`ted`, `ja`, `neni`, `uz`, and `kdyz`). All-token Keystroke Savings
+(`KSS@6`) is **50.96% EN and 40.60% CS** (`+0.35pp` KSS@6 from Czech
+extension depth `150k -> 400k`, 95% bootstrap CI `[+0.19pp, +0.53pp]`),
+while columnar 1/2/3/4-letter extension indexing keeps per-keystroke
+latency at **0.22 ms mean / 1.82 ms max** across 475,000 combined words.
 
 Prediction game: 8 of 15. Case 7, "I w" to "would", entered at rank 4
 with the 2026-08-27 smoothing; case 16, "listening to playl" to
