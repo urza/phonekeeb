@@ -77,11 +77,13 @@ function savePersonal() {
 
 function flushPendingLearn() {
   if (!pendingLearn) return;
-  const { word, ctx } = pendingLearn;
+  const { items } = pendingLearn;
   pendingLearn = null;
   if (!learnEnabled) return;
-  personal.learn(word, ctx);
-  personalDirty++;
+  for (const { word, ctx } of items) {
+    personal.learn(word, ctx);
+    personalDirty++;
+  }
   if (personalDirty >= 20) savePersonal();
 }
 
@@ -117,14 +119,37 @@ window.addEventListener('pageshow', (e) => {
 // (space, enter, punctuation drags and slots, chip taps) funnels
 // through one rule, while immediate backspaces or delete glides cancel
 // the buffered word before personal.learn() runs.
-function maybeLearnCommittedWord() {
+function maybeLearnCommittedWord(spanWords = 1) {
   if (!learnEnabled) return;
   const before = typedText.slice(0, caret);
+  const canon = (w) => (personal.pinned.has(w) ? w : w.toLowerCase());
+  if (spanWords === 2) {
+    const m2 = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +([\p{L}'’]+(?:-[\p{L}'’]+)*)[^\p{L}'’-]$/u);
+    if (m2 && m2[1].length <= 24 && m2[2].length <= 24) {
+      const rest = before.slice(0, -m2[0].length);
+      if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn();
+      const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
+      const prev2Raw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? null;
+      const prev = prevRaw ? canon(prevRaw) : null;
+      const prev2 = prev2Raw ? canon(prev2Raw) : null;
+      const atStart = /(?:^|\n)\s*$/.test(rest);
+      const w1 = canon(m2[1]);
+      const w2 = canon(m2[2]);
+      pendingLearn = {
+        items: [
+          { word: w1, ctx: { prev, prev2, atStart } },
+          { word: w2, ctx: { prev: w1, prev2: prev, atStart: false } },
+        ],
+        start: caret - m2[0].length,
+        end: caret - 1,
+      };
+      return;
+    }
+  }
   const m = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*)[^\p{L}'’-]$/u);
   if (!m || m[1].length > 24) return;
   const rest = before.slice(0, -m[1].length - 1);
   if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn();
-  const canon = (w) => (personal.pinned.has(w) ? w : w.toLowerCase());
   const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
   // The word before prev, only when spaces alone separate all three.
   // Same rule renderSuggestions uses to address the trigram tables, so
@@ -134,8 +159,7 @@ function maybeLearnCommittedWord() {
   const prev2 = prev2Raw ? canon(prev2Raw) : null;
   const atStart = /(?:^|\n)\s*$/.test(rest);
   pendingLearn = {
-    word: canon(m[1]),
-    ctx: { prev, prev2, atStart },
+    items: [{ word: canon(m[1]), ctx: { prev, prev2, atStart } }],
     start: caret - 1 - m[1].length,
     end: caret - 1,
   };
@@ -550,8 +574,10 @@ suggestionsEl.addEventListener('click', (e) => {
   typedText = typedText.slice(0, start) + word + (addSpace ? ' ' : '') + rest;
   caret = start + word.length + (addSpace || rest.startsWith(' ') ? 1 : 0);
   // An accepted chip is a committed word too (the caret sits right
-  // after the word's separator when one exists).
-  maybeLearnCommittedWord();
+  // after the word's separator when one exists). Two-word missing-space
+  // repair chips ("the cat", "jak se") queue both halves as separate
+  // single-word commits so PersonalModel never receives a space token.
+  maybeLearnCommittedWord(word.includes(' ') ? 2 : 1);
   syncCurrentWord();
   renderSuggestions();
   renderOutput();

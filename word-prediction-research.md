@@ -1081,6 +1081,59 @@ words the old list could not represent. A test that gets harder because
 the vocabulary got better is not a regression, but it is also not a
 number to quote as one.
 
+## Stage 3 predictor and typo-repair ablations (added 2026-11-30)
+
+Built on the Stage 2 (`75k` EN / `400k` CS) vocabularies, we ran six
+controlled one-by-one A/B ablations on `prediction.js`, `main.js`, and
+`tools/build-ngrams.py`, adapting non-neural ranking and typo-repair
+ideas from Droneboard (`droneboard-research.md`) and the open items in
+`prediction-roadmap.md`. Every experiment was evaluated against the
+Stage 2 baseline on `tools/eval-prediction.mjs` (`n = 4000` held-out
+all-token items per language), `tools/eval-game.mjs`,
+`tools/bench-predict.mjs` (`< 1 ms` mean and `< 4 ms` max gate), and
+the 14 targeted benchmark slices in `tools/eval-stage3.mjs`, with
+paired McNemar exact/chi-square tests and 1000x bootstrap 95%
+confidence intervals (`tools/paired-stats.mjs`). Only upgrades with
+positive accuracy/KSS gains and safe latency stayed; washes and
+regressions were reverted.
+
+### Controlled ablation log (kept wins and reverted negatives)
+
+| Experiment | Variant tested | Decision | Key measured delta |
+|---|---|---|---|
+| **1a. Dual surface + folded n-gram heads** | `headsExact` + multi-entry `headsFolded` (`heads2Exact` + `heads2Folded`), `SAME_PATH = 0.4` log-linear prior/context blend on plain-ASCII `prev` | **KEPT** | Recovered all `99` dropped core bigram heads (`12` EN, `87` CS) and `1003` trigram contexts (`259` EN, `744` CS). Shadowed exact-head `KSS@6` `+7.34pp` EN / `+6.58pp` CS; plain-ASCII `prev` `KSS@6` `+1.36pp` EN / `+1.73pp` CS; all-token `KSS@6` `+0.06pp` EN / `+0.04pp` CS |
+| **1b. Candidate-side homograph unigram dilution** | Blend homograph bigram conditional toward unigram (`beta = 0.1..0.3`) on folded collisions | **REVERTED** | Regressed CS homograph hit@1 from `86.0%` to `57.6%` (`beta = 0.3`) because rare plain-ASCII homographs over-amplified against true contextual inflections |
+| **2a. Bigram unseen backoff mass normalization** | Divide bigram `gamma` by `max(0.05, 1 - sum_{w in kept} P_uni(w))` at decode time (`GAMMA_SCALE = 0.5`) | **KEPT** | Cumulative with Exp 1: all-token `KSS@6` `+0.08pp` EN (CI `[+0.04, +0.12]`) and `+0.10pp` CS (CI `[+0.05, +0.14]`) at zero byte cost |
+| **2a-tri. Trigram unseen mass normalization** | Divide trigram `gamma` by `1 - sum_{w in kept(tri)} P_bi(w)` | **REVERTED** | Regressed `next-word` hit@1 by `-0.2pp` because top-8 trigram successors overlap heavily with `P_bi` and inflate `gamma_tri` |
+| **2b. Kneser-Ney continuation backoff** | Replace `P_uni(w)` in bigram backoff with `P_cont(w) = N_+(., w) / N_+(., .)` across `GAMMA_SCALE = 0.25..0.70` and blends `0.5, 1.0` | **REVERTED** | `P_cont` follows `~ P_uni^0.74` EN / `P_uni^0.72` CS. Unlike unpruned KenLM, top-32/48 bigram caps push legitimate mid-rank completions into backoff; flattening `P_uni` regressed `prefix-2` (`-0.5pp` EN, `-0.3pp` CS), CS `KSS@6` (`-0.13pp`), and `eval-game` (`8/15 -> 7/15`) |
+| **3. Wide pruned bigrams + `q_min` harmonic clamp** | Core heads top `48` (`pair >= 20` core, `pair >= 12` ext up to `30k` EN / `50k` CS); ext heads up to `15k` EN / `25k` CS (`total >= 100`, top `8`, `pair >= 25`); `O(\|bi.p\|)` ext scoring + `(qMin * rawBi) / (qMin + rawBi)` clamp (`634 + 784 KiB` gz) | **KEPT** | Lifted all-token `KSS@6` by `+0.94pp` EN and `+1.26pp` CS; ext-target `KSS@6` `+2.28pp` EN / `+2.25pp` CS (`prefix-2` hit@1 `0.0% -> 4.7%` EN, `0.1% -> 5.1%` CS, `p < 1e-20`). Wider `t4` (`2416 KiB` gz) cost `+1000 KiB` for `+0.14pp` and was dropped |
+| **4a. Sticky HMM posterior + cognate margin + prefix floor** | 2-state HMM (`LANG_SWITCH_P = 0.05`, window `8`), diacritic/apostrophe evidence, cognate continuity (`COGNATE_MARGIN = 1.2` when settled `>= 0.58`), `LANG_FLOORS = [0.005, 0.005, 0.02, 0.05]` | **KEPT** | Cut 1-letter EN chip intrusion in settled CS from `2.05%` to `0.70%` (`-66%`); lifted CS short-prefix `KSS@6` by `+3.11pp` and bilingual stream `KSS@6` by `+1.58pp` |
+| **4b. Cross-session empty-start language bias** | Carry prior message language (`0.60..0.75`) onto empty `recent = []` | **REVERTED** | Regressed code-switched message starts (`45.63% -> 45.41%` `KSS@6`); fresh starts stay `50/50` |
+| **5a. Adjacent 2-char swap edits + `typoScorer` hook** | Export `withinOneEditPrefix` + `defaultTypoScorer`; add `options.typoScorer` and adjacent transpositions (`"teh" -> "the"`, `"dorby" -> "dobrý"`) | **KEPT** | Lifted swap-typo hit@1/hit@3 from `25.6/33.6% -> 65.1/81.0%` EN (`+39.5pp/+47.4pp`) and `14.8/22.1% -> 51.9/69.8%` CS (`+37.1pp/+47.7pp`) at `0.00pp` clean KSS cost |
+| **5b-strict. Droneboard `corrfirst` (`minTypoLen = 3`)** | Disable all fuzzy edits on 2-letter prefixes | **REVERTED** | Gained `+0.36pp` EN / `+0.27pp` CS clean `KSS@6`, but collapsed `typo-2` from `40.4% -> 0.0%` EN and `27.9% -> 0.0%` CS |
+| **5b-surgical. Block 2-to-1 extra-char deletes (`minExtraDelLen = 3`)** | Keep `minTypoLen = 2` for substitutions/swaps/insertions, forbid 2-letter -> 1-letter deletions (`"am" -> "a"`, `"id" -> "i"`) | **KEPT** | Improved **both** clean `KSS@6` (`+0.04pp` EN, `+0.06pp` CS; game #1 `amazing` rank `6 -> 5`) **and** `typo-2` hit@3 (`+3.6pp` EN, `+2.0pp` CS) |
+| **5c. SymSpell 4-to-3 delete + `extFour` ext typo index** | Top `60000` ext entries indexed in 3-char delete buckets (`cap 20`) + `extFour` scan for prefixes `>= 4` chars (`extTypoKeepFirst = true`) | **KEPT** | Lifted extension-word typo hit@1/3/6 from `2.7/3.8/4.4% -> 40.8/62.7/72.6%` EN and `1.7/2.3/3.0% -> 25.9/40.8/47.4%` CS (`"playlsit" -> "playlist"` HIT@1, `"algorimtus" -> "algoritmus"` HIT@1) |
+| **6. Missing-space two-word split repair** | Cuts `2..len-2` when `len` is `4..18` and `topExact` is empty or `<= 2` items `< 2e-5`; `0.004 * sqrt(P(w1\|ctx) * P(w2\|w1))`; 2-word `pendingLearn` split in `main.js` | **KEPT** | Achieved `95.0%` EN and `87.1%` CS hit@1 on fused pairs (`"thecat" -> "the cat"`, `"jakse" -> "jak se"`, `"zeuz" -> "že už"`) with `0.00pp` clean KSS loss and zero space keys in `PersonalModel` |
+
+### Stage 2 vs Stage 3 end-to-end held-out comparison
+
+`tools/eval-prediction.mjs --compare` (`n = 4000` held-out all-token
+items per language, 400 MiB OpenSubtitles slice, mixed EN+CS model with
+trigrams and `475000` combined words):
+
+| Metric (all held-out tokens) | EN Stage 2 | EN Stage 3 | EN Delta (95% CI) | CS Stage 2 | CS Stage 3 | CS Delta (95% CI) |
+|---|---|---|---|---|---|---|
+| **KSS@6** | 50.96% | **52.02%** | **+1.07pp** `[+0.85, +1.30]` | 40.60% | **42.05%** | **+1.44pp** `[+1.18, +1.72]` |
+| **KSS@3** | 44.39% | **45.63%** | **+1.25pp** `[+0.99, +1.51]` | 33.89% | **35.48%** | **+1.58pp** `[+1.29, +1.91]` |
+| **next-word** hit@1 / hit@3 | 13.98 / 25.57% | **14.97 / 27.02%** | **+1.00 / +1.45pp** (`p = 2.3e-8`) | 10.38 / 18.13% | **11.92 / 20.47%** | **+1.55 / +2.35pp** (`p = 1.7e-15`) |
+| **prefix-2** hit@1 / hit@3 | 54.18 / 66.93% | **56.41 / 69.01%** | **+2.23 / +2.08pp** (`p = 5.1e-20`) | 38.72 / 50.79% | **40.77 / 53.12%** | **+2.05 / +2.33pp** (`p = 8.6e-14`) |
+| **typo-2** hit@1 / hit@3 | 26.42 / 38.43% | **31.20 / 44.01%** | **+4.78 / +5.57pp** (`p = 3.1e-42`) | 18.10 / 26.34% | **20.65 / 29.83%** | **+2.54 / +3.49pp** (`p = 1.6e-16`) |
+
+`tools/bench-predict.mjs` across all 475,000 words, wide bigrams,
+trigrams, SymSpell extension typos, and missing-space split repair
+measures **0.33 ms mean, 0.20 ms p50, 1.25 ms p95, and 3.26 ms max**
+per keystroke (`< 1 ms` mean and `< 4 ms` max target met).
+
 ## Personalization plan (added 2026-08-25)
 
 Status 2026-08-26: Component A (learning while typing) is shipped —

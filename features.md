@@ -203,12 +203,19 @@ weight to the glide targets the language model expects next.
   replaces that word, the same whole-word rule as above.
 - One mixed English+Czech model, no switching. Both vocabularies live
   in one predictor with per-language probabilities (counts normalized
-  inside each language). A sentence-language posterior over the last
-  6 words (nearest weighted most, decay 0.65 per step, per-word
-  log-odds clamped to 2.5) scales each language's scores, so Czech
-  chips sink mid-English-sentence and the reverse. The prior never
-  drops below 0.05 for either language, and a fresh strip with no
-  context serves both at 50/50.
+  inside each language). A sticky two-state HMM sentence-language
+  posterior over the last 8 words (per-word switch probability 0.05,
+  log-odds clamped to 2.5, surface Czech diacritics and English
+  apostrophes treated as strong language evidence, and ambiguous
+  bilingual cognates within a 1.2 log-odds margin ignored once settled
+  past 0.58) scales each language's scores, so Czech chips sink
+  mid-English-sentence and the reverse. Inside `predict()`, the
+  cross-language floor scales with typed prefix length (`0.005` on 0 to
+  1 letters, `0.02` on 2 letters, `0.05` on 3+ letters), suppressing
+  1-letter English intrusions in settled Czech while keeping deliberate
+  4-letter code-switched words reachable; standalone `langPosterior()`
+  calls keep the `0.05` floor, and a fresh strip with no context serves
+  both at 50/50.
 - Trigram layer (2026-08-26): `trigrams-en.js` / `trigrams-cs.js`
   hold two-word contexts ("co se" leads to "děje"); the score walks
   trigram, then bigram, then unigram with backoff, and the
@@ -221,24 +228,28 @@ weight to the glide targets the language model expects next.
   contexts seen 200+ times with top 8 successors seen 6+ times. The
   cap was 4 until the smoothing below made the tail worth more; these
   tables cost nothing at first paint, so the deeper cap was free.
-- Per-context backoff weights (2026-08-27, table format v3): each
-  stored head and context carries its own backoff weight gamma
-  instead of sharing one flat discount. The builders compute it by
-  absolute discounting: an absolute discount D, estimated once per
-  order from the count-of-counts of the unfiltered pair counts
-  (D = n1 / (n1 + 2 n2)), comes off every kept successor's count, and
-  gamma = (D x kept + dropped) / T is what the discount and the
-  pruned tail leave for words the list does not hold. The kept
-  probabilities and gamma then sum to 1. This is what the flat 0.15
-  could not express: "thank" keeps gamma 0.005 because almost all of
-  its mass is on "you", while "the" keeps 0.779 because its top
-  successors cover little. The runtime scales every stored gamma by
-  0.5, because the level it hands down to is a weak estimator (a
-  plain unigram, not a continuation distribution); unscaled gammas
-  measured worse on next-word and typo rows. The flat 0.15 survives
-  for the two cases with no stored gamma: the cross-language guard,
-  and a cached v2 table with no weight in its head token.
-- Extension vocabulary (2026-08-26, resourced 2026-08-30, upgraded 2026-11-29):
+- Per-context backoff weights and `q_min` upper bounds (2026-08-27,
+  upgraded 2026-11-30): each stored head and context carries its own
+  backoff weight gamma instead of sharing one flat discount. The
+  builders compute it by absolute discounting: an absolute discount D,
+  estimated once per order from the count-of-counts of the unfiltered
+  pair counts (D = n1 / (n1 + 2 n2)), comes off every kept successor's
+  count, and gamma = (D x kept + dropped) / T is what the discount and
+  the pruned tail leave for words the list does not hold. Bigram head
+  tokens also record the lowest kept discounted count `q` (`T|g|q`),
+  decoded into `qMin = q / T`. At decode time, bigram `gamma` is
+  normalized by the unseen unigram probability mass
+  `max(0.05, 1 - sum_{w in kept} P_uni(w))` and scaled by `0.5`
+  (continuation backoff `P_cont` and trigram unseen-mass normalization
+  were both measured and reverted; see `word-prediction-research.md`).
+  At score time, backed-off bigram estimates `rawBi = gamma * P_uni(w)`
+  pass through a smooth harmonic `q_min` clamp
+  `(qMin * rawBi) / (qMin + rawBi)` so giant unigrams dropped by pruning
+  cannot outrank grammatical successors ("the " no longer surfaces "you"
+  or "the"). The flat 0.15 survives for the two cases with no stored
+  gamma: the cross-language guard, and a cached v2 table with no weight
+  in its head token.
+- Extension vocabulary (2026-08-26, resourced 2026-08-30, upgraded 2026-11-30):
   `words-ext-en.js` / `words-ext-cs.js` grow the candidate pool past
   the core top-3000 lists, to 75000 combined English and 400000
   combined Czech forms (`475000` total; Czech inflection spreads one
@@ -267,13 +278,16 @@ weight to the glide targets the language model expects next.
   validating Common Czech colloquial suffixes (`CS_COLLOQ`, e.g.
   `novej`, `dobrýho`, `říkaj`, `tancujou`), spoken allowlist words
   (`kámo`, `abysme`, `airsoftové`), and hyphenated `-li` clitics
-  (`je-li`, `chcete-li`, `bude-li`, `není-li`). Ext words are unigram
-  completion candidates only: never typo hypotheses and never n-gram
-  heads or successors. `Predictor` stores ext words in per-language
+  (`je-li`, `chcete-li`, `bude-li`, `není-li`). Frequent extension
+  words also participate in the wide bigram tables (up to rank `15000`
+  EN / `25000` CS as heads and `30000` EN / `50000` CS as targets) and
+  in a fast SymSpell 3-letter delete index over the top `60000`
+  extension entries per language (`EXT_SYM_BUCKET_CAP = 20`) for
+  prefixes of 4+ letters. `Predictor` stores ext words in per-language
   columnar arrays with capped (`64`) 1-, 2-, and 3-letter prefix buckets,
   4-letter prefix buckets for longer prefixes, and exact bucket
   probability sums for `predictWithScores()`, keeping keystroke latency
-  at `0.22 ms` mean (`1.82 ms` max) across 475k words. The ~8.6 MB raw
+  at `0.33 ms` mean (`3.26 ms` max) across 475k words. The ~8.6 MB raw
   (`2.55 MiB` gzipped) lazy-loads after first paint (body marker
   `data-ext-words`) in chunks of 4000 words per frame.
 - Diacritics, apostrophe, and `-li` clitic restoration: matching runs on
@@ -282,15 +296,30 @@ weight to the glide targets the language model expects next.
   "dont" offers "don't", and gesture-typed "jeli" or "chceteli" matches
   "je-li" or "chcete-li". One mechanism serves all three. The display
   keeps the real spelling.
-- Typo tolerance: prefixes within one edit (substitution, missing or
-  extra letter; 2+ typed letters) admit core-vocabulary candidates at
-  a 0.005 multiplier. At most 2 strip slots go to such one-edit
-  hypotheses while exact-prefix candidates exist (2026-08-27, the
-  game's cause B: giant words one edit away, "a"/"all"/"my" for "am",
-  crowded out real completions like "amazing"). A fully mistyped word
-  still fills the strip: capped entries return when exact candidates
-  run out. Swept: 1 slot costs 4pp of corrupted-prefix hit@3, 3 slots
-  cost a real game hit.
+- Typo tolerance and missing-space splits (upgraded 2026-11-30):
+  prefixes within one edit (substitution, adjacent 2-letter swap,
+  missing letter, or extra letter on 3+ typed letters; 2+ typed letters
+  overall) admit core-vocabulary candidates at a `0.005` multiplier via
+  a pluggable `options.typoScorer` hook (`defaultTypoScorer` /
+  `withinOneEditPrefix` exported from `prediction.js`, keeping
+  `prediction.js` DOM-free and input-method agnostic). Blocking 2-letter
+  to 1-letter extra-character deletions (`minExtraDelLen = 3`) prevents
+  "am" from admitting "a" while preserving 2-letter substitution and
+  swap repairs ("teh" -> "the", "dorby" -> "dobrý"). On prefixes of 4+
+  letters, `Predictor` also queries its 4-letter extension buckets and
+  3-letter SymSpell delete buckets (`EXT_TYPO_CAP = 60000`, keeping the
+  first letter or initial adjacent swap) so extension typos such as
+  "playlsit" -> "playlist" and "algorimtus" -> "algoritmus" recover in
+  sub-millisecond time. When a 4 to 18 letter prefix has zero exact
+  completions (or at most 2 weak ones below `2e-5`), `Predictor` scores
+  two-word missing-space splits across cuts `2..len-2` using
+  `0.004 * sqrt(P(w1 | ctx) * P(w2 | w1))` ("thecat" -> "the cat",
+  "jakse" -> "jak se", "zeuz" -> "že už"), capped below any exact
+  whole-word match; tapping a two-word chip inserts both words and
+  queues two single-word `PersonalModel` items so space characters never
+  enter the personal store. At most 2 strip slots go to typo or split
+  hypotheses while exact-prefix candidates exist; capped entries return
+  when exact candidates run out.
 - Context-miss discount (2026-08-27, the game's cause C): when a
   stored successor list exists for the context but does not hold the
   candidate, the backoff multiplier is 0.15, not the classic 0.4: a
@@ -305,30 +334,33 @@ weight to the glide targets the language model expects next.
 - Verbatim chip: when the typed word (2+ letters) earned no chip, it
   takes the last slot as typed, so an out-of-vocabulary word is always
   acceptable and, in the future, learnable.
-- Bigram tables v3: `bigrams-en.js` / `bigrams-cs.js`, generated by
-  `tools/build-ngrams.py` from the same OpenSubtitles dump as the word
-  lists (one corpus, one attribution). Per head: the total adjacency
-  count and the head's backoff weight, plus the top 32 successors with
-  discounted pair counts, log-quantized
-  (code = round(ln(value) x 8), decode exp(code/8), ~13% steps); a
-  pair needs 20 occurrences in the 400 MiB corpus prefix and both
-  words in the 3000-word core vocabulary (2026-08-27; the earlier
-  tier was top 12 / floor 4 on an 80 MiB prefix, then top 24, and the
-  sweep showed the corpus size alone changes nothing when the floor
-  scales with it: the gain is pure successor depth, and it was still
-  paying at top 48, which only the first-paint byte budget stopped.
-  502 KiB gzipped against 229 at the first tier). Clause punctuation (.!?…)
-  and out-of-vocabulary tokens break adjacency; every 100th corpus
-  line is held out for the eval harness, so the tables never train on
-  it. Lookup is by the head's stripped key, so gesture-typed "dekuji"
-  finds the successors of "děkuji"; when two heads share a key
-  ("hell", "he'll") the more frequent head owns it.
+- Wide bigram tables and dual surface/folded lookup (2026-11-30):
+  `bigrams-en.js` / `bigrams-cs.js`, generated by `tools/build-ngrams.py`
+  with `--ext words-ext-<lang>.js` from the 400 MiB OpenSubtitles dump
+  prefix (every 100th line held out). Core heads keep up to 48
+  successors (`pair >= 20` for core targets, `pair >= 12` for extension
+  targets up to rank `30000` EN / `50000` CS); frequent extension heads
+  up to rank `15000` EN / `25000` CS (`head total >= 100`) keep up to 8
+  successors (`pair >= 25`), totaling `14496` EN heads (`184957`
+  successors, `634 KiB` gzipped) and `22603` CS heads (`198613`
+  successors, `784 KiB` gzipped). Non-core successors are scored in
+  `O(|bi.p|)` per active context with zero scan of the 400k extension
+  tail ("bez ohledu", "ke dveřím", "each other's"). Both bigrams and
+  trigrams index exact lowercase surface strings (`headsExact`,
+  `heads2Exact`) alongside multi-entry folded fallback maps
+  (`headsFolded`, `heads2Folded`), preserving all `99` core bigram heads
+  ("we'll"/"well", "its"/"it's", "dobré"/"dobře", "může"/"muže",
+  "že"/"ze") and `1003` trigram contexts that single-slot folded maps
+  previously overwrote. Surface-marked `prev` words use exact lookup;
+  plain-ASCII `prev` words blend matching folded heads weighted by
+  `P_uni(h)^0.4 * P_bi(h | prev2)^0.6`.
 - Measured on held-out subtitles (`tools/eval-prediction.mjs`, 400 MiB
-  corpus prefix, mixed model, trigram and extension tables on, 2026-11-29):
-  core-pair hit@3 is next-word 37% EN / 34% CS, two-letter prefix 77%
-  EN / 75% CS, corrupted prefix 52% EN / 47% CS; all-token Keystroke
-  Savings (`KSS@6`) is 51.0% EN / 40.6% CS (`97.64%` EN and `94.86%` CS
-  held-out token coverage).
+  corpus prefix, mixed model, trigram and extension tables on, 2026-11-30):
+  core-pair hit@3 is next-word 37.0% EN / 33.8% CS, two-letter prefix
+  79.7% EN / 77.3% CS, corrupted prefix 56.3% EN / 50.4% CS; all-token
+  Keystroke Savings (`KSS@6`) is 52.0% EN / 42.1% CS (`+1.07pp` EN and
+  `+1.44pp` CS over Stage 2, `97.64%` EN and `94.86%` CS held-out token
+  coverage).
 - The prediction prefix is the run of letters, in-word apostrophes, and
   internal word hyphens (`je-li`) just before the caret, derived from
   the text on every change. So punctuation ends the word, an apostrophe
@@ -851,7 +883,7 @@ and symbol pad. They share a shape, and the rules below hold for both.
     two builds can never mix. Activating a new worker deletes every
     older cache.
   - The extension word lists (`words-ext-en.js`, `words-ext-cs.js`) are
-    precached in `ASSETS` so offline sessions keep full 200000-word
+    precached in `ASSETS` so offline sessions keep full 475000-word
     coverage; `bench.html` appends a per-run `bench` query to bypass
     both the service worker precache and the HTTP cache when timing cold
     fetches. The trigram tables are not precached (they are lazy behind
@@ -914,14 +946,19 @@ storage failure (private browsing) never breaks the feature itself.
   end-to-end flows (hello in one stroke, prediction chips, function
   taps, delete glide with undelete, double-tap period, caret glide,
   letter-cards smoke, emoji picker, number and symbol pad).
-- `tools/eval-prediction.mjs` and `tools/eval-game.mjs`: the prediction
-  quality harnesses. `eval-prediction.mjs` scores the real `Predictor`
-  on held-out subtitle lines (every 100th line of the 400 MiB dump
-  prefix, cached in `tools/corpus/`), reporting `KSS@6/3/1`, `hit@1/3/6`,
-  and `OOV` rate for next-word, 2-letter prefix, and one-edit typo modes.
-  Both harnesses support `--save baseline.json` and `--compare baseline.json`
-  for paired McNemar exact/chi2 top-1 significance tests and 1,000x
-  paired bootstrap 95% confidence intervals (`tools/paired-stats.mjs`).
+- `tools/eval-prediction.mjs`, `tools/eval-game.mjs`, and
+  `tools/eval-stage3.mjs`: the prediction quality harnesses.
+  `eval-prediction.mjs` scores the real `Predictor` on held-out subtitle
+  lines (every 100th line of the 400 MiB dump prefix, cached in
+  `tools/corpus/`), reporting `KSS@6/3/1`, `hit@1/3/6`, and `OOV` rate
+  for next-word, 2-letter prefix, and one-edit typo modes.
+  `eval-stage3.mjs` evaluates 14 targeted slices (colliding exact and
+  plain-ASCII n-gram heads, homographs, non-core bigram targets,
+  code-switching and cognates, Czech short prefixes, adjacent swaps,
+  extension typos, and fused missing-space pairs). All three harnesses
+  support `--save baseline.json` and `--compare baseline.json` for
+  paired McNemar exact/chi2 top-1 significance tests and 1,000x paired
+  bootstrap 95% confidence intervals (`tools/paired-stats.mjs`).
 
 ## Porting notes (Swift)
 
@@ -956,24 +993,26 @@ Tuned constants, one place to read them all:
 | Capital loop | crossings 5 to 8 map to 1 to 4, uppercase |
 | Suggestions | at most 6 chips, two rows of 3; rank 1 bottom right, likelihood falls leftward then to the upper row |
 | Suggestion strip | 88 px tall (two 40 px lines + 8 px gap); chips a fixed third wide |
-| Bigram successors per head | top 32, pair count >= 20 (400 MiB corpus), core vocabulary only |
+| Bigram successors per head | core heads top 48 (`pair >= 20` core, `pair >= 12` ext up to `30k` en / `50k` cs); ext heads up to `15k` en / `25k` cs (`head total >= 100`), top 8 (`pair >= 25`); `14496` en / `22603` cs heads (`634 KiB` / `784 KiB` gz) |
+| Dual n-gram head lookup | exact surface maps (`headsExact`, `heads2Exact`) + multi-entry folded maps (`headsFolded`, `heads2Folded`); plain-ASCII blend `P_uni^0.4 * P_bi^0.6` (`SAME_PATH = 0.4`) |
 | Trigram contexts | count >= 200; top 8 successors, triple count >= 6 |
 | N-gram count quantization | code = round(ln(value) x 8); decode exp(code/8) |
-| Absolute discount D | per order, n1 / (n1 + 2 n2) over the unfiltered counts: 0.4820 en / 0.4740 cs bigrams, 0.5034 en / 0.4963 cs trigrams |
-| Backoff weight gamma | per stored head or context, (D x kept + dropped) / T; emitted as the head token "T\|g" |
-| Backoff weight scale | 0.5 x every stored gamma at decode time |
+| Absolute discount D | per order, n1 / (n1 + 2 n2) over the unfiltered counts: 0.5039 en / 0.5053 cs bigrams, 0.5034 en / 0.4963 cs trigrams |
+| Backoff weight gamma | per stored head or context, `(D x kept + dropped) / T`, emitted as `"T\|g\|q"` on bigrams (`qMin = q / T`); bigram gamma normalized by `max(0.05, 1 - seenLower)` |
+| Backoff weight scale | 0.5 x stored gamma at decode time; bigram backoff clamped via `(qMin * rawBi) / (qMin + rawBi)` |
 | Context-miss discount | 0.15 x next level, only where no stored gamma exists: another language knows the context, or a legacy v2 table |
 | Personal-model backoff | 0.4 x personal unigram on a personal bigram miss |
-| Typo edit penalty | 0.005 per edit, one edit max, prefix of 2+, core words only |
+| Typo edit penalty | 0.005 per edit (`options.typoScorer`), one edit max (substitution, adjacent swap, missing char, or extra char on `3+` letters), prefix `2+` on core words and `4+` on top `60000` ext words via 3-char SymSpell delete (`EXT_SYM_BUCKET_CAP = 20`) + `extFour` |
+| Missing-space split | prefix `4..18` chars when `topExact` is empty or `<= 2` items below `2e-5`; cuts `2..len-2`, score `0.004 * sqrt(P(w1\|ctx) * P(w2\|w1))`, unigram floor `2e-6` en / `8e-7` cs |
 | Typo strip slots | at most 2 while exact-prefix candidates exist; capped entries refill a short strip |
 | Extension vocabulary | 75000 en (3000 + 72000) / 400000 cs (3000 + 397000) combined forms; Harper v3.3.0 (en, Title cap 10k) and LibreOffice hunspell cs_CZ 25.2 (cs, Title cap 15k + 20x accent guard + CS_COLLOQ + -li clitics); core sum scaled to 1e9 |
 | Data file form | `export const X = JSON.parse(\`...\`)`, never a literal: Safari's parser overflows its stack on a 147000-entry array literal |
-| Strip latency | 475000 words with trigrams (`tools/bench-predict.mjs`): 0.22 ms mean, 1.82 ms max (0.43 ms next-word, 0.07 ms 1-letter prefix), against a 16 ms frame |
+| Strip latency | 475000 words with wide bigrams and trigrams (`tools/bench-predict.mjs`): 0.33 ms mean, 0.20 ms p50, 1.25 ms p95, 3.26 ms max, against a 16 ms frame |
 | Vocabulary membership | wordfreq^0.5 x OpenSubtitles^0.5 (diacritic-bearing lines for cs), add-one smoothed on the subtitle side |
 | Vocabulary counts | OpenSubtitles probability alone, add-one smoothed; the core sum is the denominator |
-| Candidate scan | core first-letter bucket + columnar 1/2/3/4-letter ext buckets (`EXT_BUCKET_CAP = 64` for lengths 1 to 3) for a typed prefix; core tier only for an empty prefix |
+| Candidate scan | core first-letter bucket + active n-gram ext successors + columnar 1/2/3/4-letter ext buckets (`EXT_BUCKET_CAP = 64` for lengths 1 to 3) + 4-letter SymSpell ext typo buckets |
 | Extension load chunk | 4000 words per frame |
-| Language posterior | window 6 words, decay 0.65, log-odds clamp 2.5, floor 0.05 |
+| Language posterior | sticky 2-state HMM, window 8 words, switch prob 0.05, cognate margin 1.2 (settled >= 0.58), log-odds clamp 2.5, prefix-length floors `[0.005, 0.005, 0.02, 0.05]` |
 | Personal blend | 0.3 x personal + 0.7 x static |
 | Personal enrollment | out-of-vocabulary words need 2 sightings |
 | Personal decay | halve all counts past 50000 learned tokens |
@@ -981,7 +1020,7 @@ Tuned constants, one place to read them all:
 | Pinned floor count | 3 (above the enrollment threshold, so a pin also adds a word) |
 | Learned history | last 500 committed words, as (word, previous word, timestamp) |
 | Personal save | every 20th learned word, plus pagehide/hidden |
-| Settled-outcome buffer | 1 word (flushed when the next word commits, or on Clear/pagehide; canceled on backspace into the word) |
+| Settled-outcome buffer | 1 commit (1 single word, or 2 sequential single words from a missing-space split chip; flushed when the next word commits or on Clear/pagehide; canceled on backspace) |
 | Learned word length cap | 24 characters (1..24 chars, letters required, no spaces or control characters) |
 | Personal import caps | 5 MB file size, 20000 words, 50000 contexts/pairs per order, positive integer counts |
 | Typo suspect | absent from core and extension vocabularies, count <= 3, length >= 3, one edit (swap included) from a core word; bulk delete forgets |
