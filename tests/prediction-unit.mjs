@@ -6,7 +6,10 @@
 // (tata -> táta), apostrophe restoration (its -> it's, the prediction
 // game's miss), typo tolerance, and the verbatim chip.
 
-import { Predictor, stripDiacritics, matchKey } from '../prediction.js';
+import {
+  Predictor, PersonalModel, applyPrefixCase, stripDiacritics, matchKey,
+  withinOneEditPrefix, defaultTypoScorer,
+} from '../prediction.js';
 import { WORDS as WORDS_EN } from '../words-en.js';
 import { WORDS as WORDS_CS } from '../words-cs.js';
 import { BIGRAMS as BIGRAMS_EN } from '../bigrams-en.js';
@@ -23,8 +26,12 @@ const p = new Predictor([
   { id: 'cs', words: WORDS_CS, bigrams: BIGRAMS_CS },
 ]);
 
-check('matchKey folds diacritics and apostrophes',
-  matchKey("don't") === 'dont' && stripDiacritics('řekl') === 'rekl');
+check('matchKey folds diacritics, apostrophes, and clitic hyphens',
+  matchKey("don't") === 'dont'
+    && matchKey('je-li') === 'jeli'
+    && matchKey('není-li') === 'nenili'
+    && matchKey('chcete-li') === 'chceteli'
+    && stripDiacritics('řekl') === 'rekl');
 
 // Diacritics restoration: a fully typed base-letter word offers its
 // accented form first.
@@ -119,5 +126,206 @@ const zapla = p.predict('zapla', 20,
   { prev: 'a', prev2: 'vykoupat', recent: ['se', 'šla', 'vykoupat', 'a'] });
 check('ext cs: zapla reaches zaplavat',
   zapla.includes('zaplavat'), JSON.stringify(zapla));
+
+// --- Bug 4: lowercase defaults, prefix-case transfer, pinned casing --
+check('lowercase prefix keeps dictionary lowercase',
+  p.predict('cau', 5).includes('čau') && !p.predict('cau', 5).includes('Čau')
+    && p.predict('im', 5)[0] === "i'm",
+  JSON.stringify([p.predict('cau', 3), p.predict('im', 3)]));
+check('leading-capital prefix capitalizes accented Czech and contractions',
+  p.predict('Cau', 5).includes('Čau')
+    && p.predict('Cau', 5, { recent: ['ahoj'] })[0] === 'Čau'
+    && p.predict('Im', 5)[0] === "I'm"
+    && p.predict('Rek', 5).some((w) => w.startsWith('Řek'))
+    && p.predict('Skol', 5).some((w) => w.startsWith('Škol')),
+  JSON.stringify([p.predict('Cau', 3), p.predict('Im', 3), p.predict('Rek', 3)]));
+check('single uppercase letter uses title case, not all-caps',
+  applyPrefixCase('čau', 'C') === 'Čau' && applyPrefixCase("i'm", 'I') === "I'm");
+check('all-caps prefix of 2+ letters uppercases whole suggestion',
+  p.predict('CAU', 5).includes('ČAU') && p.predict('IM', 5)[0] === "I'M",
+  JSON.stringify([p.predict('CAU', 3), p.predict('IM', 3)]));
+
+const casedPersonal = new PersonalModel(null);
+casedPersonal.pin('OSN');
+casedPersonal.pin('iPhone');
+casedPersonal.pin('OpenAI');
+casedPersonal.learn('iPhone', { prev: 'my' });
+casedPersonal.learn('iPhone', { prev: 'my' });
+p.setPersonal(casedPersonal);
+const osnStrip = p.predict('osn', 6);
+check('pinned OSN keeps uppercase on lowercase prefix without lowercase twin',
+  osnStrip.includes('OSN') && !osnStrip.includes('osn'), JSON.stringify(osnStrip));
+const iphStrip = p.predict('iph', 6);
+check('pinned iPhone keeps mixed case on lowercase prefix without lowercase twin',
+  iphStrip[0] === 'iPhone' && !iphStrip.includes('iphone'), JSON.stringify(iphStrip));
+check('pinned iPhone keeps mixed case on leading-capital prefix',
+  p.predict('Iph', 6)[0] === 'iPhone', JSON.stringify(p.predict('Iph', 6)));
+check('pinned iPhone uppercases on all-caps prefix',
+  p.predict('IPH', 6)[0] === 'IPHONE', JSON.stringify(p.predict('IPH', 6)));
+check('pinned ext word iPhone surfaces on empty-prefix bigram context',
+  p.predict('', 6, { prev: 'my', recent: ['my'] }).includes('iPhone'),
+  JSON.stringify(p.predict('', 6, { prev: 'my', recent: ['my'] })));
+check('pinned OOV OpenAI matches lowercase prefix',
+  p.predict('opena', 6)[0] === 'OpenAI', JSON.stringify(p.predict('opena', 6)));
+p.setPersonal(null);
+
+// --- predictWithScores() helper & DOM-free contract ------------------
+const scoredDe = p.predictWithScores('dekuji', 5);
+check('predictWithScores matches predict word order',
+  JSON.stringify(scoredDe.map((c) => c.word)) === JSON.stringify(p.predict('dekuji', 5)));
+check('predictWithScores exposes calibrated prob on unambiguous restoration',
+  scoredDe[0]?.word === 'děkuji' && scoredDe[0].prob > 0.9 && scoredDe[0].score > 0
+    && scoredDe[0].typo === false && scoredDe[0].verbatim === false,
+  JSON.stringify(scoredDe));
+const scoredTypo = p.predictWithScores('hwllo', 5);
+check('predictWithScores marks typo and verbatim entries',
+  scoredTypo[0]?.word === 'hello' && scoredTypo[0].typo === true
+    && scoredTypo.some((c) => c.word === 'hwllo' && c.verbatim === true && c.prob === 0),
+  JSON.stringify(scoredTypo));
+check('predictWithScores handles zero limit safely',
+  p.predictWithScores('hel', 0).length === 0);
+
+// --- Step 2: clitic matching + columnar ext indexing equivalence ------
+const cliticPred = new Predictor([
+  { id: 'cs', words: [['je', 1000], ['jeli', 80], ['chcete', 200]], bigrams: {} },
+]);
+cliticPred.addWords('cs', [['je-li', 40], ['chcete-li', 25], ['není-li', 15]]);
+check('gesture-typed jeli and chceteli match hyphenated Czech -li clitics',
+  cliticPred.predict('jeli', 5).includes('je-li')
+    && cliticPred.predict('chceteli', 5)[0] === 'chcete-li'
+    && cliticPred.predict('nenili', 5)[0] === 'není-li'
+    && cliticPred.predict('Jeli', 5).includes('Je-li'),
+  JSON.stringify([cliticPred.predict('jeli', 5), cliticPred.predict('chceteli', 5)]));
+
+// --- Stage 3 upgrades: dual heads, wide bigrams, HMM posterior, typos, splits ---
+
+// Experiment 1: exact surface heads + folded fallback blending.
+check('colliding exact bigram heads survive load in both languages',
+  p.langs[0].headsExact.has("we'll") && p.langs[0].headsExact.has('well')
+    && p.langs[0].headsExact.has('its') && p.langs[0].headsExact.has("it's")
+    && p.langs[1].headsExact.has('dobré') && p.langs[1].headsExact.has('dobře')
+    && p.langs[1].headsExact.has('může') && p.langs[1].headsExact.has('muže')
+    && p.langs[1].headsExact.has('že') && p.langs[1].headsExact.has('ze'));
+check('exact surface context disambiguates we\'ll, dobré, and může',
+  p.predict('', 5, { prev: "we'll", recent: ["we'll"] })[0] === 'be'
+    && p.predict('', 5, { prev: 'dobré', recent: ['dobré'] })[0] === 'ráno'
+    && p.predict('', 5, { prev: 'může', recent: ['to', 'může'] })[0] === 'být',
+  JSON.stringify([
+    p.predict('', 3, { prev: "we'll", recent: ["we'll"] }),
+    p.predict('', 3, { prev: 'dobré', recent: ['dobré'] }),
+    p.predict('', 3, { prev: 'může', recent: ['to', 'může'] }),
+  ]));
+check('plain-ASCII prev blends folded Czech heads cleanly',
+  p.predict('', 5, { prev: 'muze', recent: ['to', 'muze'] })[0] === 'být'
+    && p.predict('', 5, { prev: 'uz', recent: ['ja', 'uz'] }).some((w) => ['je', 'jsem', 'se'].includes(w)),
+  JSON.stringify([
+    p.predict('', 5, { prev: 'muze', recent: ['to', 'muze'] }),
+    p.predict('', 5, { prev: 'uz', recent: ['ja', 'uz'] }),
+  ]));
+check('context disambiguates possessive its vs contraction it\'s',
+  p.predict('its', 5, { prev: 'of', prev2: 'part', recent: ['part', 'of'] })[0] === 'its'
+    && p.predict('its', 5, { prev: 'think', recent: ['i', 'think'] })[0] === "it's",
+  JSON.stringify([
+    p.predict('its', 3, { prev: 'of', prev2: 'part', recent: ['part', 'of'] }),
+    p.predict('its', 3, { prev: 'think', recent: ['i', 'think'] }),
+  ]));
+
+const triCollide = new Predictor([{
+  id: 'cs',
+  words: [['dobré', 600], ['dobře', 900], ['se', 1000], ['ráno', 200], ['máš', 250]],
+  trigrams: { 'dobré se': '40 ráno|38', 'dobře se': '40 máš|38' },
+}]);
+check('colliding trigram contexts keep distinct exact heads and blend on ASCII',
+  triCollide.predict('', 3, { prev2: 'dobré', prev: 'se' })[0] === 'ráno'
+    && triCollide.predict('', 3, { prev2: 'dobře', prev: 'se' })[0] === 'máš'
+    && triCollide.predict('', 3, { prev2: 'dobre', prev: 'se' }).includes('ráno')
+    && triCollide.predict('', 3, { prev2: 'dobre', prev: 'se' }).includes('máš'));
+
+// Experiments 2 & 3: wide pruned bigrams + q_min upper bound clamping.
+const afterThe = p.predict('', 6, { prev: 'the', recent: ['in', 'the'] });
+check('q_min clamp keeps ungrammatical giants out of "the " next-word strip',
+  !afterThe.includes('you') && !afterThe.includes('the'),
+  JSON.stringify(afterThe));
+check('wide bigrams index non-core heads and boost extension targets',
+  p.langs[0].headsExact.size > 10000
+    && p.langs[1].headsExact.size > 15000
+    && p.predict('ot', 5, { prev: 'each', recent: ['with', 'each'] }).includes("other's")
+    && p.predict('oh', 5, { prev: 'bez', recent: ['a', 'bez'] })[0] === 'ohledu'
+    && p.predict('dv', 5, { prev: 'ke', recent: ['jdi', 'ke'] })[0] === 'dveřím',
+  JSON.stringify([
+    p.predict('ot', 5, { prev: 'each', recent: ['with', 'each'] }),
+    p.predict('oh', 3, { prev: 'bez', recent: ['a', 'bez'] }),
+    p.predict('dv', 3, { prev: 'ke', recent: ['jdi', 'ke'] }),
+  ]));
+
+// Experiment 4: sticky HMM posterior, cognate margin, and prefix-length floor.
+check('standalone langPosterior keeps >= 0.05 floor while short prefix tightens it',
+  p.langPosterior(['proč', 'je', 'to']).en >= 0.05
+    && p.langPosterior(['proč', 'je', 'to'], { prefixLen: 1 }).en <= 0.01);
+check('cognates in settled Czech sentence do not flip posterior to English',
+  p.langPosterior(['já', 'vím', 'že', 'to', 'a']).cs > 0.92
+    && p.langPosterior(['já', 'vím', 'že', 'to', 'no']).cs > 0.84,
+  JSON.stringify(p.langPosterior(['já', 'vím', 'že', 'to', 'a'])));
+check('1-letter prefix in settled Czech suppresses English contractions',
+  !p.predict('i', 5, { prev: 'jsem', recent: ['já', 'už', 'jsem'] }).includes("i'm"),
+  JSON.stringify(p.predict('i', 5, { prev: 'jsem', recent: ['já', 'už', 'jsem'] })));
+
+// Experiment 5: swaps, minExtraDelLen = 3, SymSpell ext typos, pluggable typoScorer.
+check('withinOneEditPrefix supports adjacent swaps and blocks 2->1 extra-char deletes',
+  withinOneEditPrefix('the', 'teh', true, 3)
+    && !withinOneEditPrefix('a', 'am', true, 3)
+    && defaultTypoScorer('the', 'teh') > 0
+    && defaultTypoScorer('a', 'am') === 0);
+check('adjacent-swap typos repair in English and Czech',
+  p.predict('teh', 5)[0] === 'the'
+    && p.predict('form', 5, { prev: 'came', recent: ['he', 'came'] })[0] === 'from'
+    && p.predict('dorby', 5, { recent: ['dobrý', 'den'] })[0] === 'dobrý',
+  JSON.stringify([
+    p.predict('teh', 3),
+    p.predict('form', 3, { prev: 'came', recent: ['he', 'came'] }),
+    p.predict('dorby', 3, { recent: ['dobrý', 'den'] }),
+  ]));
+check('2-letter prefix "am" no longer admits 1-letter typo "a"',
+  !p.predict('am', 6, { prev: 'are', prev2: 'you', recent: ['you', 'are'] }).includes('a'),
+  JSON.stringify(p.predict('am', 6, { prev: 'are', prev2: 'you', recent: ['you', 'are'] })));
+check('SymSpell extension typo index recovers playlsit and algorimtus',
+  p.predict('playlsit', 5)[0] === 'playlist'
+    && p.predict('algorimtus', 5)[0] === 'algoritmus',
+  JSON.stringify([p.predict('playlsit', 3), p.predict('algorimtus', 3)]));
+
+const customScorerPred = new Predictor(
+  [{ id: 'en', words: [['hello', 100], ['world', 100]] }],
+  { typoScorer: (candKey, typed) => (candKey === 'world' && typed === 'wxld' ? 0.5 : 0) },
+);
+check('pluggable typoScorer option overrides typo channel cleanly',
+  customScorerPred.predict('wxld', 3)[0] === 'world',
+  JSON.stringify(customScorerPred.predict('wxld', 3)));
+
+// Experiment 6: missing-space two-word split repair.
+check('missing-space split repairs fused English and Czech pairs with case transfer',
+  p.predict('thecat', 5)[0] === 'the cat'
+    && p.predict('Thecat', 5)[0] === 'The cat'
+    && p.predict('jakse', 5, { recent: ['ahoj'] })[0] === 'jak se'
+    && p.predict('zeuz', 5, { recent: ['myslím'] })[0] === 'že už',
+  JSON.stringify([
+    p.predict('thecat', 3),
+    p.predict('Thecat', 3),
+    p.predict('jakse', 3, { recent: ['ahoj'] }),
+    p.predict('zeuz', 3, { recent: ['myslím'] }),
+  ]));
+check('missing-space split stays behind real whole words and multi-completion stems',
+  p.predict('chceteli', 5)[0] === 'chcete-li'
+    && !p.predict('predik', 5, { prev: 'nového', recent: ['zkouška', 'nového'] }).some((w) => w.includes(' ')),
+  JSON.stringify([
+    p.predict('chceteli', 3),
+    p.predict('predik', 5, { prev: 'nového', recent: ['zkouška', 'nového'] }),
+  ]));
+
+const predSource = await (await import('node:fs/promises')).readFile(
+  new URL('../prediction.js', import.meta.url), 'utf8',
+);
+const predCode = predSource.replace(/^\s*\/\/.*$/gm, '');
+check('prediction.js stays DOM-free and wheel-free',
+  !/\b(?:document|window|navigator|localStorage|HTMLElement|GestureDecoder)\b/.test(predCode));
 
 process.exit(failures ? 1 : 0);
