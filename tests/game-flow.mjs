@@ -137,10 +137,48 @@ check('tracing prompts for the path',
 const beforeTrace = await page.evaluate(() =>
   JSON.parse(localStorage.getItem('phonekeeb.game.v1'))['urza-layout']);
 
-await draw(strokeFor(second.slot.sector, second.slot.direction, second.slot.crossings));
-check('a correct trace is confirmed',
+// Bug 7: pointercancel mid-trace clears trail and resets decoder cleanly.
+await page.mouse.move(cx, cy);
+await page.mouse.down();
+await page.mouse.move(...pt(SECTOR_MID[second.slot.sector]), { steps: 3 });
+await page.evaluate(() => {
+  document.getElementById('pad').dispatchEvent(
+    new PointerEvent('pointercancel', { bubbles: true, pointerId: 1 }),
+  );
+});
+await page.mouse.up();
+check('pointercancel mid-trace leaves prompt in tracing mode',
+  (await page.locator('#promptNote').textContent()).includes('trace'),
+  await page.locator('#promptNote').textContent());
+
+// Snapshot pad pixels before drawing (ghost-only baseline) so we can
+// verify Bug 8: pointerup must NOT erase the completed trace trail, and
+// post-commit finger wobble before lift must NOT overwrite 'traced'.
+const ghostOnlyData = await page.evaluate(() => document.getElementById('pad').toDataURL());
+
+const traceSpec = strokeFor(second.slot.sector, second.slot.direction, second.slot.crossings);
+await page.mouse.move(cx, cy);
+await page.mouse.down();
+const tStep = traceSpec.from < traceSpec.to ? 8 : -8;
+await page.mouse.move(...pt(traceSpec.from), { steps: 3 });
+for (let a = traceSpec.from; tStep > 0 ? a <= traceSpec.to : a >= traceSpec.to; a += tStep) {
+  await page.mouse.move(...pt(a));
+}
+await page.mouse.move(cx, cy, { steps: 4 }); // commits 'traced' on center entry
+// Post-commit wobble across an arm and back BEFORE finger lift:
+const wobbleSpec = strokeFor(second.slot.sector, wrongDir, 1);
+await page.mouse.move(...pt(wobbleSpec.from), { steps: 2 });
+await page.mouse.move(...pt(wobbleSpec.to), { steps: 4 });
+await page.mouse.move(cx, cy, { steps: 2 });
+await page.mouse.up();
+
+check('a correct trace survives post-commit wobble before lift',
   (await page.locator('#promptNote').textContent()).includes('that is the motion'),
   await page.locator('#promptNote').textContent());
+
+const afterLiftData = await page.evaluate(() => document.getElementById('pad').toDataURL());
+check('completed trace trail stays drawn on the pad after pointerup',
+  afterLiftData !== ghostOnlyData);
 
 const afterTrace = await page.evaluate(() =>
   JSON.parse(localStorage.getItem('phonekeeb.game.v1'))['urza-layout']);
@@ -167,12 +205,15 @@ check('three answers counted', (await page.locator('#step').textContent()).start
 const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('phonekeeb.game.v1') || '{}'));
 const saved = stored['urza-layout'];
 check('progress persisted under the layout id', !!saved && saved.step === 3, JSON.stringify(stored).slice(0, 120));
-check('right answer moved a box up', saved?.letters?.[first.letter]?.box === 1,
+const repeatedFirstOnThird = third.letter === first.letter;
+check('right answer moved a box up',
+  saved?.letters?.[first.letter]?.box === (repeatedFirstOnThird ? 0 : 1),
   JSON.stringify(saved?.letters?.[first.letter]));
 check('wrong answer reset a box', saved?.letters?.[second.letter]?.box === 0,
   JSON.stringify(saved?.letters?.[second.letter]));
 check('a recall time was recorded', (saved?.letters?.[first.letter]?.times ?? []).length === 1);
-check('"Show me" recorded no time', (saved?.letters?.[third.letter]?.times ?? []).length === 0,
+check('"Show me" recorded no time',
+  (saved?.letters?.[third.letter]?.times ?? []).length === (repeatedFirstOnThird ? 1 : 0),
   JSON.stringify(saved?.letters?.[third.letter]));
 
 // --- 6. progress survives a reload ----------------------------------

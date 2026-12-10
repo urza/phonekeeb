@@ -2,7 +2,7 @@ import { GestureDecoder, angleToSector } from './gesture-decoder.js';
 import { letterAt, validateLayout, SECTORS, DIRECTIONS, FIRST_ARM, landingSector } from './layout.js';
 import { LAYOUTS, buildLayout, DEFAULT_LAYOUT } from './layouts.js';
 import { THEMES, THEME_VARS, DEFAULT_THEME, SECTOR_COLORS } from './themes.js';
-import { Predictor, PersonalModel } from './prediction.js';
+import { Predictor, PersonalModel, applyPrefixCase } from './prediction.js';
 import { WORDS as WORDS_EN } from './words-en.js';
 import { WORDS as WORDS_CS } from './words-cs.js';
 import { BIGRAMS as BIGRAMS_EN } from './bigrams-en.js';
@@ -64,13 +64,36 @@ try { learnEnabled = localStorage.getItem(LEARN_KEY) !== '0'; } catch {}
 // whole store per word; every 20th learn (plus leaving the page) is
 // plenty for a convenience model.
 let personalDirty = 0;
+// One-word settled-outcome buffer: a separated word waits here until
+// the following word commits (or Clear / pagehide flushes the session).
+// Backspacing or delete-gliding into the word or its trailing separator
+// drops pendingLearn so corrected slips are never learned.
+let pendingLearn = null; // { word, ctx, start, end }
+
 function savePersonal() {
   personalDirty = 0;
   try { localStorage.setItem(PERSONAL_KEY, JSON.stringify(personal)); } catch {}
 }
-window.addEventListener('pagehide', () => { if (personalDirty) savePersonal(); });
+
+function flushPendingLearn(nextWord = null) {
+  if (!pendingLearn) return;
+  const { word, ctx } = pendingLearn;
+  pendingLearn = null;
+  if (!learnEnabled) return;
+  personal.learn(word, nextWord ? { ...ctx, next: nextWord } : ctx);
+  personalDirty++;
+  if (personalDirty >= 20) savePersonal();
+}
+
+window.addEventListener('pagehide', () => {
+  flushPendingLearn();
+  if (personalDirty) savePersonal();
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden' && personalDirty) savePersonal();
+  if (document.visibilityState === 'hidden') {
+    flushPendingLearn();
+    if (personalDirty) savePersonal();
+  }
 });
 
 // dictionary.html edits the same store. Coming back here is normally a
@@ -81,32 +104,45 @@ document.addEventListener('visibilitychange', () => {
 // already flushed before the freeze.
 window.addEventListener('pageshow', (e) => {
   if (!e.persisted) return;
+  pendingLearn = null;
   personalDirty = 0;
   personal = loadPersonal();
   predictor.setPersonal(personal);
   renderSuggestions();
 });
 
-// A word is learned when a separator lands right behind it: the text
-// before the caret ends in word-then-one-non-word-character. Derived
-// from the text like syncCurrentWord, so every commit path (space,
-// enter, punctuation drags and slots, chip taps) funnels through one
-// rule, and backspaces or glides never learn anything.
+// A word is queued for learning when a separator lands right behind it:
+// the text before the caret ends in word-then-one-non-word-character.
+// Derived from the text like syncCurrentWord, so every commit path
+// (space, enter, punctuation drags and slots, chip taps) funnels
+// through one rule, while immediate backspaces or delete glides cancel
+// the buffered word before personal.learn() runs.
 function maybeLearnCommittedWord() {
   if (!learnEnabled) return;
   const before = typedText.slice(0, caret);
-  const m = before.match(/([\p{L}'’]+)[^\p{L}'’]$/u);
+  // Match either one trailing non-word code point (including astral emoji)
+  // or the two-character ". " produced by double-tap-center period.
+  const m = before.match(/([\p{L}'’]+)(?:[^\p{L}'’]|\. )$/u);
   if (!m || m[1].length > 24) return;
-  const rest = before.slice(0, -m[1].length - 1);
-  const prev = rest.match(/([\p{L}'’]+) *$/u)?.[1]?.toLowerCase() ?? null;
+  const canon = (w) => (personal.pinned.has(w) ? w : w.toLowerCase());
+  const word = canon(m[1]);
+  const rest = before.slice(0, m.index);
+  if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn(word);
+  const prevRaw = rest.match(/([\p{L}'’]+) *$/u)?.[1] ?? null;
   // The word before prev, only when spaces alone separate all three.
   // Same rule renderSuggestions uses to address the trigram tables, so
   // the personal trigrams are learned under the context that reads them.
-  const prev2 = rest.match(/([\p{L}'’]+) +[\p{L}'’]+ *$/u)?.[1]?.toLowerCase() ?? null;
+  const prev2Raw = rest.match(/([\p{L}'’]+) +[\p{L}'’]+ *$/u)?.[1] ?? null;
+  const recent = rest.match(/[\p{L}'’]+/gu)?.slice(-8).map(canon) ?? [];
+  const prev = prevRaw ? canon(prevRaw) : null;
+  const prev2 = prev2Raw ? canon(prev2Raw) : null;
   const atStart = /(?:^|\n)\s*$/.test(rest);
-  personal.learn(m[1].toLowerCase(), { prev, prev2, atStart });
-  personalDirty++;
-  if (personalDirty >= 20) savePersonal();
+  pendingLearn = {
+    word,
+    ctx: { prev, prev2, recent, atStart },
+    start: m.index,
+    end: m.index + m[1].length,
+  };
 }
 
 // The build number this script was loaded under, taken from the ?v=
@@ -323,6 +359,14 @@ function toLocalPoint(event) {
 }
 
 function insertAtCaret(s) {
+  if (pendingLearn) {
+    if (caret < pendingLearn.start) {
+      pendingLearn.start += s.length;
+      pendingLearn.end += s.length;
+    } else if (caret <= pendingLearn.end) {
+      pendingLearn = null;
+    }
+  }
   typedText = typedText.slice(0, caret) + s + typedText.slice(caret);
   caret += s.length;
 }
@@ -332,6 +376,14 @@ function insertAtCaret(s) {
 // still down.
 function deleteBeforeCaret(n) {
   const cut = Math.min(n, caret);
+  if (pendingLearn) {
+    if (caret <= pendingLearn.start) {
+      pendingLearn.start -= cut;
+      pendingLearn.end -= cut;
+    } else if (caret - cut < pendingLearn.end) {
+      pendingLearn = null;
+    }
+  }
   const removed = typedText.slice(caret - cut, caret);
   typedText = typedText.slice(0, caret - cut) + typedText.slice(caret);
   caret -= cut;
@@ -398,11 +450,24 @@ function commitGesture(commit) {
 
 function applyFunction(sector) {
   const fn = FUNCTION_KEYS[sector];
-  if (fn === 'backspace') deleteBeforeCaret(1);
-  else if (fn === 'enter') insertAtCaret('\n');
+  if (fn === 'backspace') {
+    deleteBeforeCaret(1);
+    if (pendingLearn && caret <= pendingLearn.end) pendingLearn = null;
+  } else if (fn === 'enter') {
+    insertAtCaret('\n');
+  }
 }
 
+// Guard against async loadExtWords() / loadTrigrams() calling
+// replaceChildren() while a thumb is pressed on a suggestion chip,
+// which detaches the pressed <button> before pointerup and drops the
+// native click event.
+let chipPointerId = null;
+let chipPressSeq = 0;
+let suggestionsDirty = false;
+
 function renderSuggestions() {
+  suggestionsDirty = false;
   // Bigram context: the completed word before the current prefix, valid
   // only when spaces alone separate them; punctuation or a newline
   // resets it. The language posterior reads further back: the last few
@@ -428,6 +493,14 @@ function renderSuggestions() {
   }));
 }
 
+function renderSuggestionsIfIdle() {
+  if (chipPointerId !== null) {
+    suggestionsDirty = true;
+    return;
+  }
+  renderSuggestions();
+}
+
 // Our own caret element: #output is a div, so there is no browser
 // caret to reuse. Rebuilt on every render; the empty span adds nothing
 // to textContent, so tests keep reading the plain text.
@@ -450,14 +523,48 @@ function renderOutput() {
   caretEl.scrollIntoView({ block: 'nearest' });
 }
 
+suggestionsEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  if (e.target.closest?.('button[data-word]')) {
+    chipPointerId = e.pointerId;
+    chipPressSeq++;
+  }
+});
+window.addEventListener('pointerup', (e) => {
+  if (e.pointerId !== chipPointerId) return;
+  const seq = chipPressSeq;
+  // Defer past the synchronous click that follows pointerup so the
+  // pressed <button> stays attached through click dispatch.
+  setTimeout(() => {
+    if (chipPointerId !== null && chipPressSeq === seq) {
+      chipPointerId = null;
+      if (suggestionsDirty) renderSuggestions();
+    }
+  }, 0);
+});
+window.addEventListener('pointercancel', (e) => {
+  if (e.pointerId !== chipPointerId) return;
+  chipPointerId = null;
+  if (suggestionsDirty) renderSuggestions();
+});
+window.addEventListener('blur', () => {
+  if (chipPointerId === null) return;
+  chipPointerId = null;
+  if (suggestionsDirty) renderSuggestions();
+});
+
 suggestionsEl.addEventListener('click', (e) => {
-  const word = e.target.dataset?.word;
-  if (!word) return;
+  const rawWord = e.target.closest?.('button[data-word]')?.dataset.word ?? e.target.dataset?.word;
+  if (!rawWord) return;
+  chipPointerId = null;
+  suggestionsDirty = false;
   // Replace the whole word around the caret, not only the prefix the
   // prediction matched on: correcting "wh|ot" via "what" must not
   // leave "ot" behind. Same character class as syncCurrentWord.
   const tail = typedText.slice(caret).match(/^[\p{L}'’]*/u)[0];
+  const word = applyPrefixCase(rawWord, currentWord || tail);
   const start = caret - currentWord.length;
+  if (pendingLearn && start <= pendingLearn.end) pendingLearn = null;
   const rest = typedText.slice(caret + tail.length);
   // A space follows the word only at the end of the text; mid-text the
   // existing separator stays (no double space, no space before ",").
@@ -740,7 +847,8 @@ function draw() {
 // for most moves inside one sector.
 function renderHud() {
   const hud = `state:${currentSnapshot.state}  sector:${currentSnapshot.sector ?? '-'}  dir:${currentSnapshot.direction ?? '-'}  lines:${currentSnapshot.crossings ?? 0}  b${BUILD}`
-    + (extError ? `  ext:${extError}` : '');
+    + (extError ? `  ext:${extError}` : '')
+    + (triError ? `  tri:${triError}` : '');
   if (hudEl.textContent !== hud) hudEl.textContent = hud;
 }
 
@@ -795,13 +903,17 @@ function updateGlide(x, y) {
   renderOutput();
 }
 
+let activePointerId = null;
+
 canvas.addEventListener('pointerdown', (e) => {
+  activePointerId = e.pointerId;
   canvas.setPointerCapture(e.pointerId);
   const { x, y } = toLocalPoint(e);
   const result = decoder.pointerDown(x, y);
   if (result.state === 'outside') {
     const angle = (Math.atan2(y - center.y, x - center.x) * 180) / Math.PI;
-    glide = { sector: angleToSector(angle), x0: x, y0: y, active: false, deleted: '', caret0: caret };
+    const savedPending = pendingLearn ? { ...pendingLearn } : null;
+    glide = { sector: angleToSector(angle), x0: x, y0: y, active: false, deleted: '', caret0: caret, savedPending };
   }
   handleResult(result, { x, y });
 });
@@ -814,15 +926,50 @@ canvas.addEventListener('pointermove', (e) => {
 });
 
 canvas.addEventListener('pointerup', (e) => {
+  if (activePointerId !== null && e.pointerId !== activePointerId) return;
+  activePointerId = null;
   const { x, y } = toLocalPoint(e);
   const result = decoder.pointerUp(x, y);
   // A wiggle can end within the decoder's tap threshold even after the
   // glide activated; the glide already edited the text, so the tap must
   // not fire a second edit on top.
   const suppressTap = glide?.active && result.committed?.type === 'function';
+  if (glide?.active && glide.sector === 'E') {
+    if (!glide.deleted && glide.savedPending) pendingLearn = glide.savedPending;
+    else if (pendingLearn && caret <= pendingLearn.end) pendingLearn = null;
+  }
   glide = null;
   if (result.committed && !suppressTap) commitGesture(result.committed);
   currentSnapshot = decoder.snapshot();
+  renderOutput();
+  draw();
+});
+
+// System gesture preemption, incoming banners, or palm rejection emit
+// pointercancel instead of pointerup (and may release capture before
+// the listener runs). Roll back any in-flight hold-glide edit and reset
+// decoder + trail so the wheel never stays frozen mid-stroke.
+canvas.addEventListener('pointercancel', (e) => {
+  if (activePointerId === null || e.pointerId !== activePointerId) return;
+  activePointerId = null;
+  if (glide) {
+    if (glide.active && glide.sector === 'E') {
+      if (glide.deleted) insertAtCaret(glide.deleted);
+      pendingLearn = glide.savedPending;
+    } else if (glide.active && glide.sector === 'N') {
+      caret = Math.max(0, Math.min(typedText.length, glide.caret0));
+    }
+    glide = null;
+  }
+  decoder.reset();
+  currentSnapshot = decoder.snapshot();
+  trail.length = 0;
+  if (trailRaf !== null) {
+    cancelAnimationFrame(trailRaf);
+    trailRaf = null;
+  }
+  syncCurrentWord();
+  renderSuggestions();
   renderOutput();
   draw();
 });
@@ -849,6 +996,7 @@ layoutModeEl.addEventListener('change', () => {
 // Set when the extension tier could not load, and shown in the HUD: a
 // keyboard running on 6000 words instead of 200000 must say so.
 let extError = '';
+let triError = '';
 
 async function loadExtWords() {
   if (document.body.dataset.extWords === '1') return;
@@ -877,10 +1025,13 @@ async function loadExtWords() {
     // nothing anywhere said so. The HUD now carries it.
     document.body.dataset.extWords = 'failed';
     extError = e?.message ? String(e.message).slice(0, 40) : 'failed';
+    renderHud();
     return;
   }
+  extError = '';
   document.body.dataset.extWords = '1';
-  renderSuggestions();
+  renderHud();
+  renderSuggestionsIfIdle();
 }
 
 const TRIGRAMS_KEY = 'phonekeeb.trigrams';
@@ -889,18 +1040,24 @@ try { trigramsEnabled = localStorage.getItem(TRIGRAMS_KEY) !== '0'; } catch {}
 
 async function loadTrigrams() {
   if (!trigramsEnabled || document.body.dataset.trigrams === '1') return;
+  triError = '';
   try {
     const [en, cs] = await Promise.all([
       import('./trigrams-en.js'),
       import('./trigrams-cs.js'),
     ]);
+    if (!trigramsEnabled) return;
     predictor.setTrigrams('en', en.TRIGRAMS);
     predictor.setTrigrams('cs', cs.TRIGRAMS);
-  } catch {
+  } catch (e) {
+    document.body.dataset.trigrams = 'failed';
+    triError = e?.message ? String(e.message).slice(0, 40) : 'failed';
+    renderHud();
     return; // offline or blocked: bigrams keep working
   }
   document.body.dataset.trigrams = '1';
-  renderSuggestions();
+  renderHud();
+  renderSuggestionsIfIdle();
 }
 
 trigramsEl.checked = trigramsEnabled;
@@ -911,7 +1068,9 @@ trigramsEl.addEventListener('change', () => {
     loadTrigrams();
   } else {
     predictor.clearTrigrams();
+    triError = '';
     delete document.body.dataset.trigrams;
+    renderHud();
     renderSuggestions();
   }
 });
@@ -922,9 +1081,11 @@ trigramsEl.addEventListener('change', () => {
 learnTypingEl.checked = learnEnabled;
 learnTypingEl.addEventListener('change', () => {
   learnEnabled = learnTypingEl.checked;
+  if (!learnEnabled) pendingLearn = null;
   try { localStorage.setItem(LEARN_KEY, learnEnabled ? '1' : '0'); } catch {}
 });
 forgetTypingEl.addEventListener('click', () => {
+  pendingLearn = null;
   personal = new PersonalModel(null);
   predictor.setPersonal(personal);
   personalDirty = 0;
@@ -942,6 +1103,7 @@ sectorColorsEl.addEventListener('change', () => {
 });
 
 clearButton.addEventListener('click', () => {
+  flushPendingLearn();
   typedText = '';
   caret = 0;
   currentWord = '';
@@ -993,16 +1155,23 @@ function typeFromPanel(text) {
   // A panel character ends the current word for prediction, and a
   // period must not appear from a space tapped before it.
   lastSpaceTapAt = 0;
+  maybeLearnCommittedWord();
   syncCurrentWord();
   renderSuggestions();
   renderOutput();
 }
 
 function editFromPanel(action) {
-  if (action === 'backspace') deleteBeforeCaret(1);
-  else if (action === 'space') insertAtCaret(' ');
-  else if (action === 'enter') insertAtCaret('\n');
+  if (action === 'backspace') {
+    deleteBeforeCaret(1);
+    if (pendingLearn && caret <= pendingLearn.end) pendingLearn = null;
+  } else if (action === 'space') {
+    insertAtCaret(' ');
+  } else if (action === 'enter') {
+    insertAtCaret('\n');
+  }
   lastSpaceTapAt = 0;
+  maybeLearnCommittedWord();
   // A backspace can uncover a word, so the prefix is re-read like any
   // other edit.
   syncCurrentWord();

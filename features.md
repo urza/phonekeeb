@@ -116,7 +116,10 @@ both glides measure horizontal travel only, one character per 14 px:
   to restore from the glide's own buffer, while the finger is still
   down. The count follows the live drag distance in both directions.
   Lifting keeps the result and drops the buffer; only characters
-  deleted during the current glide are restorable.
+  deleted during the current glide are restorable. If the operating
+  system cancels the touch (`pointercancel`), any characters removed
+  during the interrupted glide are restored, a North caret glide snaps
+  back to its starting caret offset, and the decoder and trail reset.
 - Top (N), caret move: drag right or left to walk the caret through
   the text, relative to its position at press time, clamped to the
   text ends. The caret is a blinking bar in the output box, and
@@ -170,7 +173,22 @@ weight to the glide targets the language model expects next.
   text; mid-text the existing following space is kept (no double
   space), and no space is inserted before punctuation or a newline.
   The caret lands after that following space when there is one, else
-  right after the word.
+  right after the word. Background extension and trigram loads defer
+  re-rendering the strip while a pointer is pressed on a chip, so an
+  async load cannot detach a button mid-tap.
+- Prefix-case preservation on chips: static dictionary words stay
+  lowercase by default to match casual lowercase typing. When the typed
+  prefix starts with an uppercase letter, lowercase suggestions take a
+  leading capital ("Cau" becomes "Čau", "Im" becomes "I'm"). When a
+  prefix of two or more letters is all uppercase, suggestions become all
+  uppercase ("CAU" becomes "ČAU"). Explicitly cased pinned words in the
+  personal model ("OSN", "iPhone") keep their stored casing on lowercase
+  and leading-capital prefixes.
+- Calibrated candidate scores: `Predictor.predictWithScores()` exposes
+  the same ranked strip as `predict()` alongside each candidate's raw
+  score, normalized posterior probability (`prob`), typo flag, and
+  verbatim-fallback flag, while keeping `prediction.js` free of DOM and
+  wheel dependencies.
 - Scored candidates (2026-08-26, replacing the ordered-list ranking):
   chips are ranked by probability. Candidates come from a scan of the
   merged vocabulary against the prefix; each scores
@@ -313,10 +331,17 @@ weight to the glide targets the language model expects next.
   real entries.
 - Personal learning (2026-08-26): the keyboard learns the user's own
   words and word pairs while typing, on this device only
-  (localStorage; UserDefaults on iOS). A word is learned when a
-  separator lands right behind it, one rule for every commit path
-  (space, enter, punctuation, accepted chips); backspaces and delete
-  glides never learn. Each learned word records its previous word,
+  (localStorage; UserDefaults on iOS). A word enters a one-word
+  settled-outcome buffer when a separator lands right behind it, one
+  rule for every commit path (space, enter, punctuation, accepted
+  chips), and commits to `PersonalModel.learn()` once the following
+  word commits (or when Clear or pagehide flushes the session).
+  Backspacing or East-gliding back into the buffered word or its
+  separator cancels it, so corrected slips are never learned. Plain
+  ASCII tokens that are stripped twins of known accented Czech words
+  ("dekuji" for "děkuji", "uz" for "už", "ted" for "teď") are skipped
+  by `PersonalModel.learn()` unless explicitly pinned, so space-commits
+  without chip taps cannot drown out diacritic restoration. Each learned word records its previous word,
   or a start-of-message token when it opens the text or follows a
   newline, so the model also predicts first words. Scores blend as
   0.7 x static + 0.3 x personal, with stupid backoff inside the
@@ -387,14 +412,18 @@ show.
 - **Words** lists learned words by count, with a bar that makes weight
   readable without reading the numbers. Filters: All, Typos, Pinned,
   Blocked. Blocked words live only in that filter, which is also where
-  unblocking is. Searching for a word the store lacks offers to add it.
-- **Typos** is a review queue, not a search job. A learned word the
-  static vocabulary does not know, typed at most 3 times, at least 3
-  letters, and within one edit of a common word is flagged with the
-  word it was probably meant to be. "One edit" includes a swap of two
-  neighbouring letters, because that is the typo the check exists for
-  (teh for the, thsi for this): plain edit distance scores a swap as
-  two edits and would miss it. One tap per word, or one tap for all.
+  unblocking is. Searching for a word the store lacks offers to add it,
+  preserving explicit uppercase ("OSN", "iPhone").
+- **Typos** is a review queue, not a search job. A learned word absent
+  from both the core and extension vocabularies (`words-ext-en.js`,
+  `words-ext-cs.js`), typed at most 3 times, at least 3 letters, and
+  within one edit of a common core word is flagged with the word it was
+  probably meant to be. "One edit" includes a swap of two neighbouring
+  letters, because that is the typo the check exists for (teh for the,
+  thsi for this): plain edit distance scores a swap as two edits and
+  would miss it. Deleting one word from its detail panel blocks it; bulk
+  `Delete all` calls `forget()` so valid rare words are not permanently
+  blacklisted.
 - **Phrases** lists the pairs and triples flat, sorted by count, not
   as a tree of heads. A flat list is far easier to scan on a phone.
   The start-of-message token shows as a named marker.
@@ -409,10 +438,14 @@ show.
   milliseconds per tap, in exchange for an undo that cannot drift out
   of step with the model.
 - The gear panel holds the store's size, Copy JSON, Download, Import
-  file, Clear history, Forget everything, and an Advanced section with
-  the raw JSON editable by hand. Import and hand-editing are why every
-  field of a loaded store is sanitized: junk counts are dropped and a
-  broken container degrades to empty instead of throwing.
+  file (replace), Merge file (additive count merge), Clear history,
+  Forget everything, and an Advanced section with the raw JSON editable
+  by hand (Merge store or Replace store). Explicit imports and raw edits
+  validate the payload (5 MB file cap, 20000 word cap, 50000 context and
+  pair cap, finite positive integer counts, and 1 to 24 character word
+  tokens with no spaces or control characters so `foldKey()` stays
+  unambiguous), while startup loading sanitizes bad entries and degrades
+  a broken container to empty instead of throwing.
 - Views cap at 300 rows with a line saying how many were left out;
   search reaches the tail. An expanded word shows at most 8 pairs per
   direction.
@@ -566,7 +599,10 @@ on combined en+cs statistics. Git history keeps them.
   repeat it as often as they like. It is **deliberately unscored**: the
   answer was already given away, so credit would be meaningless, and
   the practice must cost nothing to repeat. Doing the motion is what
-  builds the memory; watching it does not.
+  builds the memory; watching it does not. Once a trace commits on
+  center entry, the drawn trail stays visible on finger lift and
+  post-commit wobble is ignored until the next press; `pointercancel`
+  clears an interrupted stroke cleanly.
 - The answer panel (verdict, reveal card, hint) is drawn **over the
   pad**, not below it. Stacked below, on a phone it fell past the fold
   and answering looked like nothing happening; the pad is dead space
@@ -802,8 +838,12 @@ and symbol pad. They share a shape, and the rules below hold for both.
   - Pinned assets are cache-first. Because cache keys carry `?v=`,
     two builds can never mix. Activating a new worker deletes every
     older cache.
-  - The trigram tables are not precached (they are lazy behind the
-    "Trigram data" toggle, which exists to save mobile data); they
+  - The extension word lists (`words-ext-en.js`, `words-ext-cs.js`) are
+    precached in `ASSETS` so offline sessions keep full 200000-word
+    coverage; `bench.html` appends a per-run `bench` query to bypass
+    both the service worker precache and the HTTP cache when timing cold
+    fetches. The trigram tables are not precached (they are lazy behind
+    the "Trigram data" toggle, which exists to save mobile data); they
     are cached at runtime once actually fetched. Offline with the
     toggle on but the tables never yet fetched falls back to bigrams.
 - "Force update" button in settings: deletes all worker caches,
@@ -846,9 +886,10 @@ storage failure (private browsing) never breaks the feature itself.
 
 ## Debug and test surface
 
-- HUD line: state, sector, direction, crossing count, and
-  the loaded build number (`bN`, from the `?v=` asset pinning in
-  `index.html`). A stale phone cache is visible as an old `bN`. It is
+- HUD line: state, sector, direction, crossing count, the loaded build
+  number (`bN`, from the `?v=` asset pinning in `index.html`), and any
+  lazy-load error for extension words (`ext:...`) or trigram tables
+  (`tri:...`). A stale phone cache is visible as an old `bN`. It is
   the `#hud` element between the header and the typed text, one fixed
   monospace line; it was canvas ink until 2026-08-31, when the typed
   text took that band.
@@ -926,8 +967,10 @@ Tuned constants, one place to read them all:
 | Pinned floor count | 3 (above the enrollment threshold, so a pin also adds a word) |
 | Learned history | last 500 committed words, as (word, previous word, timestamp) |
 | Personal save | every 20th learned word, plus pagehide/hidden |
-| Learned word length cap | 24 characters |
-| Typo suspect | not in the static vocabulary, count <= 3, length >= 3, one edit (swap included) from a known word |
+| Settled-outcome buffer | 1 word (flushed when the next word commits, or on Clear/pagehide; canceled on backspace into the word) |
+| Learned word length cap | 24 characters (1..24 chars, letters required, no spaces or control characters) |
+| Personal import caps | 5 MB file size, 20000 words, 50000 contexts/pairs per order, positive integer counts |
+| Typo suspect | absent from core and extension vocabularies, count <= 3, length >= 3, one edit (swap included) from a core word; bulk delete forgets |
 | Dictionary rows | 300 per view, 8 pairs per expanded word |
 | Dictionary undo | 6 seconds, whole-store snapshot |
 | Feed run break | 5 minutes of silence, a day boundary, or a broken word chain |

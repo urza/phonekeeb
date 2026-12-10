@@ -6,7 +6,7 @@
 // (tata -> táta), apostrophe restoration (its -> it's, the prediction
 // game's miss), typo tolerance, and the verbatim chip.
 
-import { Predictor, stripDiacritics, matchKey } from '../prediction.js';
+import { Predictor, PersonalModel, applyPrefixCase, stripDiacritics, matchKey } from '../prediction.js';
 import { WORDS as WORDS_EN } from '../words-en.js';
 import { WORDS as WORDS_CS } from '../words-cs.js';
 import { BIGRAMS as BIGRAMS_EN } from '../bigrams-en.js';
@@ -119,5 +119,87 @@ const zapla = p.predict('zapla', 20,
   { prev: 'a', prev2: 'vykoupat', recent: ['se', 'šla', 'vykoupat', 'a'] });
 check('ext cs: zapla reaches zaplavat',
   zapla.includes('zaplavat'), JSON.stringify(zapla));
+
+// --- Bug 4: lowercase defaults, prefix-case transfer, pinned casing --
+check('lowercase prefix keeps dictionary lowercase',
+  p.predict('cau', 5).includes('čau') && !p.predict('cau', 5).includes('Čau')
+    && p.predict('im', 5)[0] === "i'm",
+  JSON.stringify([p.predict('cau', 3), p.predict('im', 3)]));
+check('leading-capital prefix capitalizes accented Czech and contractions',
+  p.predict('Cau', 5).includes('Čau')
+    && p.predict('Cau', 5, { recent: ['ahoj'] })[0] === 'Čau'
+    && p.predict('Im', 5)[0] === "I'm"
+    && p.predict('Rek', 5).some((w) => w.startsWith('Řek'))
+    && p.predict('Skol', 5).some((w) => w.startsWith('Škol')),
+  JSON.stringify([p.predict('Cau', 3), p.predict('Im', 3), p.predict('Rek', 3)]));
+check('single uppercase letter uses title case, not all-caps',
+  applyPrefixCase('čau', 'C') === 'Čau' && applyPrefixCase("i'm", 'I') === "I'm");
+check('all-caps prefix of 2+ letters uppercases whole suggestion',
+  p.predict('CAU', 5).includes('ČAU') && p.predict('IM', 5)[0] === "I'M",
+  JSON.stringify([p.predict('CAU', 3), p.predict('IM', 3)]));
+
+const casedPersonal = new PersonalModel(null);
+casedPersonal.pin('OSN');
+casedPersonal.pin('iPhone');
+casedPersonal.pin('OpenAI');
+casedPersonal.learn('iPhone', { prev: 'my' });
+casedPersonal.learn('iPhone', { prev: 'my' });
+p.setPersonal(casedPersonal);
+const osnStrip = p.predict('osn', 6);
+check('pinned OSN keeps uppercase on lowercase prefix without lowercase twin',
+  osnStrip.includes('OSN') && !osnStrip.includes('osn'), JSON.stringify(osnStrip));
+const iphStrip = p.predict('iph', 6);
+check('pinned iPhone keeps mixed case on lowercase prefix without lowercase twin',
+  iphStrip[0] === 'iPhone' && !iphStrip.includes('iphone'), JSON.stringify(iphStrip));
+check('pinned iPhone keeps mixed case on leading-capital prefix',
+  p.predict('Iph', 6)[0] === 'iPhone', JSON.stringify(p.predict('Iph', 6)));
+check('pinned iPhone uppercases on all-caps prefix',
+  p.predict('IPH', 6)[0] === 'IPHONE', JSON.stringify(p.predict('IPH', 6)));
+check('pinned ext word iPhone surfaces on empty-prefix bigram context',
+  p.predict('', 6, { prev: 'my', recent: ['my'] }).includes('iPhone'),
+  JSON.stringify(p.predict('', 6, { prev: 'my', recent: ['my'] })));
+check('pinned OOV OpenAI matches lowercase prefix',
+  p.predict('opena', 6)[0] === 'OpenAI', JSON.stringify(p.predict('opena', 6)));
+
+// Pinning an OOV cased word after lowercase learning preserves its lowercase bigram history.
+const oovCaseModel = new PersonalModel(null);
+for (let i = 0; i < 4; i++) oovCaseModel.learn('openai', { prev: 'use' });
+oovCaseModel.pin('OpenAI');
+p.setPersonal(oovCaseModel);
+check('pinning OOV cased OpenAI preserves learned lowercase bigram probability',
+  p.predict('', 6, { prev: 'use', recent: ['we', 'use'] })[0] === 'OpenAI',
+  JSON.stringify(p.predict('', 6, { prev: 'use', recent: ['we', 'use'] })));
+
+// Blocking a capitalized word suppresses applyPrefixCase from proposing that blocked form.
+const blockCaseModel = new PersonalModel(null);
+blockCaseModel.block('Hello');
+p.setPersonal(blockCaseModel);
+check('blocked capitalized Hello is suppressed on Hel prefix while lowercase hello stays',
+  !p.predict('Hel', 6).includes('Hello') && p.predict('hel', 6).includes('hello'),
+  JSON.stringify([p.predict('Hel', 6), p.predict('hel', 6)]));
+p.setPersonal(null);
+
+// --- predictWithScores() helper & DOM-free contract ------------------
+const scoredDe = p.predictWithScores('dekuji', 5);
+check('predictWithScores matches predict word order',
+  JSON.stringify(scoredDe.map((c) => c.word)) === JSON.stringify(p.predict('dekuji', 5)));
+check('predictWithScores exposes calibrated prob on unambiguous restoration',
+  scoredDe[0]?.word === 'děkuji' && scoredDe[0].prob > 0.9 && scoredDe[0].score > 0
+    && scoredDe[0].typo === false && scoredDe[0].verbatim === false,
+  JSON.stringify(scoredDe));
+const scoredTypo = p.predictWithScores('hwllo', 5);
+check('predictWithScores marks typo and verbatim entries',
+  scoredTypo[0]?.word === 'hello' && scoredTypo[0].typo === true
+    && scoredTypo.some((c) => c.word === 'hwllo' && c.verbatim === true && c.prob === 0),
+  JSON.stringify(scoredTypo));
+check('predictWithScores handles zero limit safely',
+  p.predictWithScores('hel', 0).length === 0);
+
+const predSource = await (await import('node:fs/promises')).readFile(
+  new URL('../prediction.js', import.meta.url), 'utf8',
+);
+const predCode = predSource.replace(/^\s*\/\/.*$/gm, '');
+check('prediction.js stays DOM-free and wheel-free',
+  !/\b(?:document|window|navigator|localStorage|HTMLElement|GestureDecoder)\b/.test(predCode));
 
 process.exit(failures ? 1 : 0);

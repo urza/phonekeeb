@@ -24,9 +24,31 @@ export function stripDiacritics(word) {
 
 // The gesture alphabet has no apostrophe either, so typing "dont" must
 // find "don't" and a fully typed "its" must offer "it's": match keys
-// drop apostrophes on top of the diacritics strip.
+// drop apostrophes on top of the diacritics strip, and fold to
+// lowercase so explicitly cased personal words ("OSN", "iPhone") index
+// and match alongside lowercase entries.
 export function matchKey(word) {
-  return stripDiacritics(word).replace(/'/g, '');
+  return stripDiacritics(word).toLowerCase().replace(/['’]/g, '');
+}
+
+// Transfer deliberate uppercase from the user's typed prefix onto a
+// candidate word while keeping lowercase dictionary defaults for casual
+// lowercase input:
+// - all-uppercase prefix of 2+ letters ("CAU", "IM") -> "ČAU", "I'M"
+// - leading uppercase letter ("Cau", "C", "Im") -> "Čau", "I'm", while
+//   leaving explicitly cased words ("iPhone", "OSN") intact
+// - lowercase or empty prefix -> candidate unchanged
+export function applyPrefixCase(word, prefix) {
+  if (!prefix || !word) return word;
+  const letters = prefix.match(/\p{L}/gu);
+  if (!letters || !letters.length) return word;
+  const isUpper = (ch) => ch === ch.toUpperCase() && ch !== ch.toLowerCase();
+  if (letters.length >= 2 && letters.every(isUpper)) return word.toUpperCase();
+  if (isUpper(letters[0])) {
+    if (word !== word.toLowerCase()) return word;
+    return word.replace(/\p{L}/u, (ch) => ch.toUpperCase());
+  }
+  return word;
 }
 
 // Tuned constants (features.md holds the words-and-numbers table).
@@ -130,36 +152,180 @@ export function withinOneEdit(a, b) {
   return true; // one char inserted into l at i
 }
 
+// Import and store-validation bounds (see dictionary.html). Capped so a
+// malformed or adversarial JSON import cannot exhaust memory, overflow
+// 32-bit bitwise decay (c >> 1), or inject spaces/control chars that
+// corrupt foldKey()'s bigram-vs-trigram seam.
+export const MAX_WORD_LEN = 24;
+export const WORDS_CAP = 20000;
+export const CTX_CAP = 50000;
+export const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+const MAX_COUNT = 100000000; // safely below 2^30 so (c >> 1) stays positive
+
 // A plain object, or an empty one. Every field of a stored model goes
 // through this pair of helpers. The store is an import target now (the
 // dictionary page accepts a JSON file), so a hand-edited or truncated
 // file has to degrade to an empty model instead of throwing.
 function asObject(v) {
-  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
 }
 
-function countMap(obj) {
-  const out = new Map();
-  for (const [k, v] of Object.entries(asObject(obj))) {
-    const n = Math.floor(Number(v));
-    if (k && Number.isFinite(n) && n > 0) out.set(k, n);
-  }
-  return out;
-}
-
-function nestedCountMap(obj) {
-  const out = new Map();
-  for (const [k, v] of Object.entries(asObject(obj))) {
-    const succ = countMap(v);
-    if (k && succ.size) out.set(k, succ);
-  }
-  return out;
+// Single word token allowed inside PersonalModel: 1..24 chars, must
+// contain at least one letter, and never whitespace or control chars
+// (including SENT_START), so foldKey() can split trigram keys on ' '
+// unambiguously.
+export function isValidWord(w) {
+  return typeof w === 'string'
+    && w.length >= 1
+    && w.length <= MAX_WORD_LEN
+    && /^[\p{L}\p{N}'’-]+$/u.test(w)
+    && /\p{L}/u.test(w);
 }
 
 // The head that stands for "start of a message" in the personal
 // bigrams: it predicts first words, where the strip is weakest. Not a
 // typeable character, so it can never collide with a real word.
 export const SENT_START = '\u0001';
+
+function isValidBiKey(k) {
+  return k === SENT_START || isValidWord(k);
+}
+
+function isValidTriKey(k) {
+  if (typeof k !== 'string') return false;
+  const cut = k.indexOf(' ');
+  if (cut <= 0 || k.indexOf(' ', cut + 1) !== -1) return false;
+  return isValidWord(k.slice(0, cut)) && isValidWord(k.slice(cut + 1));
+}
+
+function validCount(v) {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1
+    ? Math.min(v, MAX_COUNT)
+    : 0;
+}
+
+function countMap(obj, keyOk = isValidWord, cap = WORDS_CAP) {
+  const out = new Map();
+  const src = asObject(obj);
+  if (!src) return out;
+  for (const [k, v] of Object.entries(src)) {
+    if (out.size >= cap) break;
+    const n = validCount(v);
+    if (n && keyOk(k)) out.set(k, n);
+  }
+  return out;
+}
+
+function nestedCountMap(obj, keyOk, cap = CTX_CAP) {
+  const out = new Map();
+  const src = asObject(obj);
+  if (!src) return out;
+  let totalPairs = 0;
+  for (const [k, v] of Object.entries(src)) {
+    if (out.size >= cap || totalPairs >= cap) break;
+    if (!keyOk(k)) continue;
+    const succ = countMap(v, isValidWord, Math.min(WORDS_CAP, cap - totalPairs));
+    if (succ.size) {
+      out.set(k, succ);
+      totalPairs += succ.size;
+    }
+  }
+  return out;
+}
+
+function wordSet(arr, cap = WORDS_CAP) {
+  const out = new Set();
+  if (!Array.isArray(arr)) return out;
+  for (const w of arr) {
+    if (out.size >= cap) break;
+    if (isValidWord(w)) out.add(w);
+  }
+  return out;
+}
+
+// Strict validation for explicit JSON imports and raw store edits on
+// dictionary.html. Unlike constructor sanitization (which silently drops
+// bad fields so a corrupt localStorage never crashes startup), import
+// validation rejects malformed files, oversized payloads, invalid counts,
+// overlong words, and delimiter injection with a clear Error.
+export function validatePersonalStore(input) {
+  let data = input;
+  if (typeof input === 'string') {
+    const bytes = new TextEncoder().encode(input).length;
+    if (bytes > MAX_IMPORT_BYTES) {
+      throw new Error(`Store exceeds ${MAX_IMPORT_BYTES / (1024 * 1024)} MB limit`);
+    }
+    data = JSON.parse(input);
+  }
+  const d = asObject(data);
+  if (!d || (d.v !== 1 && d.v !== 2)) {
+    throw new Error('Store must be a JSON object with version v: 1 or v: 2');
+  }
+  if (d.day !== undefined && !(typeof d.day === 'number' && Number.isInteger(d.day) && d.day >= 0)) {
+    throw new Error('Invalid day field');
+  }
+  const checkFlat = (name, obj, cap) => {
+    if (obj === undefined) return;
+    const o = asObject(obj);
+    if (!o) throw new Error(`Field "${name}" must be an object`);
+    const entries = Object.entries(o);
+    if (entries.length > cap) throw new Error(`Field "${name}" exceeds ${cap} entries`);
+    for (const [k, v] of entries) {
+      if (!isValidWord(k)) throw new Error(`Invalid word token in "${name}": ${JSON.stringify(k).slice(0, 32)}`);
+      if (!validCount(v) || v > MAX_COUNT) {
+        throw new Error(`Count for "${k}" in "${name}" must be a positive integer <= ${MAX_COUNT}`);
+      }
+    }
+  };
+  const checkNested = (name, obj, keyOk) => {
+    if (obj === undefined) return;
+    const o = asObject(obj);
+    if (!o) throw new Error(`Field "${name}" must be an object`);
+    const entries = Object.entries(o);
+    if (entries.length > CTX_CAP) throw new Error(`Field "${name}" exceeds ${CTX_CAP} contexts`);
+    let pairs = 0;
+    for (const [k, sub] of entries) {
+      if (!keyOk(k)) throw new Error(`Invalid context key in "${name}": ${JSON.stringify(k).slice(0, 40)}`);
+      const so = asObject(sub);
+      if (!so) throw new Error(`Successors for "${k}" in "${name}" must be an object`);
+      const subEntries = Object.entries(so);
+      pairs += subEntries.length;
+      if (pairs > CTX_CAP) throw new Error(`Field "${name}" exceeds ${CTX_CAP} total pairs`);
+      for (const [w, v] of subEntries) {
+        if (!isValidWord(w)) throw new Error(`Invalid successor word in "${name}": ${JSON.stringify(w).slice(0, 32)}`);
+        if (!validCount(v) || v > MAX_COUNT) {
+          throw new Error(`Count for "${w}" in "${name}" must be a positive integer <= ${MAX_COUNT}`);
+        }
+      }
+    }
+  };
+  const checkList = (name, arr) => {
+    if (arr === undefined) return;
+    if (!Array.isArray(arr)) throw new Error(`Field "${name}" must be an array`);
+    if (arr.length > WORDS_CAP) throw new Error(`Field "${name}" exceeds ${WORDS_CAP} entries`);
+    for (const w of arr) {
+      if (!isValidWord(w)) throw new Error(`Invalid word token in "${name}": ${JSON.stringify(w).slice(0, 32)}`);
+    }
+  };
+  checkFlat('uni', d.uni, WORDS_CAP);
+  checkFlat('seen', d.seen, WORDS_CAP);
+  checkNested('bi', d.bi, isValidBiKey);
+  checkNested('tri', d.tri, isValidTriKey);
+  checkList('blocked', d.blocked);
+  checkList('pinned', d.pinned);
+  if (d.log !== undefined) {
+    if (!Array.isArray(d.log)) throw new Error('Field "log" must be an array');
+    if (d.log.length > WORDS_CAP) throw new Error(`Field "log" exceeds ${WORDS_CAP} entries`);
+    for (const e of d.log) {
+      if (!Array.isArray(e) || !isValidWord(e[0])
+        || !(e[1] === '' || isValidWord(e[1]))
+        || !(typeof e[2] === 'number' && Number.isFinite(e[2]) && e[2] >= 0)) {
+        throw new Error('Invalid history log entry');
+      }
+    }
+  }
+  return new PersonalModel(d);
+}
 
 // A context key folded to its match key, so a gesture-typed "dekuji"
 // finds a stored "děkuji". SENT_START is not a word and folds to
@@ -189,21 +355,62 @@ export class PersonalModel {
   // data: the toJSON() shape at the end of this class, a v1 store
   // (counts only), or null/invalid for an empty model.
   constructor(data) {
-    const d = data && (data.v === 1 || data.v === 2) ? data : null;
-    this.uni = countMap(d?.uni);
-    this.bi = nestedCountMap(d?.bi);
+    const d = data && typeof data === 'object' && !Array.isArray(data)
+      && (data.v === 1 || data.v === 2) ? data : null;
+    this.uni = countMap(d?.uni, isValidWord, WORDS_CAP);
+    this.bi = nestedCountMap(d?.bi, isValidBiKey, CTX_CAP);
     // A v1 store has none of the fields below. They arrive empty, and
     // the model then behaves exactly as it did before the upgrade.
-    this.tri = nestedCountMap(d?.tri);
-    this.seen = countMap(d?.seen); // word -> day it was last learned
-    this.blocked = new Set(Array.isArray(d?.blocked) ? d.blocked : []);
-    this.pinned = new Set(Array.isArray(d?.pinned) ? d.pinned : []);
+    this.tri = nestedCountMap(d?.tri, isValidTriKey, CTX_CAP);
+    this.seen = countMap(d?.seen, isValidWord, WORDS_CAP); // word -> day it was last learned
+    this.blocked = wordSet(d?.blocked, WORDS_CAP);
+    this.pinned = wordSet(d?.pinned, WORDS_CAP);
+    for (const w of this.blocked) {
+      this.uni.delete(w);
+      this.seen.delete(w);
+      this.pinned.delete(w);
+      this.bi.delete(w);
+      for (const ctx of [...this.tri.keys()]) {
+        const cut = ctx.indexOf(' ');
+        if (ctx.slice(0, cut) === w || ctx.slice(cut + 1) === w) this.tri.delete(ctx);
+      }
+      for (const level of [this.bi, this.tri]) {
+        for (const [k, succ] of level) {
+          succ.delete(w);
+          if (!succ.size) level.delete(k);
+        }
+      }
+    }
+    for (const k of [...this.seen.keys()]) {
+      if (!this.uni.has(k)) this.seen.delete(k);
+    }
+    for (const w of this.pinned) {
+      if (this.uni.size >= WORDS_CAP && !this.uni.has(w)) {
+        this.pinned.delete(w);
+        continue;
+      }
+      if ((this.uni.get(w) ?? 0) < PIN_COUNT) this.uni.set(w, PIN_COUNT);
+    }
     this.log = (Array.isArray(d?.log) ? d.log : [])
-      .filter((e) => Array.isArray(e) && typeof e[0] === 'string')
+      .filter((e) => Array.isArray(e) && isValidWord(e[0])
+        && (e[1] === '' || isValidWord(e[1]))
+        && !this.blocked.has(e[0])
+        && (!e[1] || !this.blocked.has(e[1]))
+        && typeof e[2] === 'number' && Number.isFinite(e[2]) && e[2] >= 0)
       .slice(-LOG_LIMIT);
-    this.day = Number.isFinite(d?.day) ? d.day : dayNumber();
+    this.day = typeof d?.day === 'number' && Number.isInteger(d.day) && d.day >= 0
+      ? d.day : dayNumber();
+    this.strippedTwinGuard = null;
     this.version = 0; // bumped on every change; the Predictor watches it
     this.rebuildIndex();
+  }
+
+  // Optional predicate (word) => boolean wired by Predictor.setPersonal
+  // so unaccented plain-ASCII twins of accented Czech words ("dekuji"
+  // for "děkuji", "uz" for "už") are never enrolled by space-commits
+  // unless the user explicitly pinned the ASCII spelling.
+  setStrippedTwinGuard(fn) {
+    this.strippedTwinGuard = typeof fn === 'function' ? fn : null;
   }
 
   rebuildIndex() {
@@ -219,7 +426,8 @@ export class PersonalModel {
         for (const c of succ.values()) t += c;
         totals.set(key, t);
         const fold = foldKey(key);
-        if (!index.has(fold)) index.set(fold, key);
+        const cur = index.get(fold);
+        if (cur === undefined || t > (totals.get(cur) ?? 0)) index.set(fold, key);
       }
     }
   }
@@ -239,20 +447,33 @@ export class PersonalModel {
   // ctx.atStart marks a word that opens a message or line, learned
   // under SENT_START. ctx.now is the injection point for the tests.
   learn(word, ctx = {}) {
+    if (!isValidWord(word)) return;
     const { prev = null, prev2 = null, atStart = false, now = Date.now() } = ctx;
     if (this.blocked.has(word)) return; // a blocked word never comes back
+    const isGuarded = (w) => !this.pinned.has(w) && !this.uni.has(w)
+      && Boolean(this.strippedTwinGuard?.(w, w === word ? ctx : { ...ctx, next: word }));
+    if (isGuarded(word)) return;
     this.ageIfDue(now);
-    this.uni.set(word, (this.uni.get(word) ?? 0) + 1);
+    if (this.uni.size >= WORDS_CAP && !this.uni.has(word)) return;
+    const nextCount = Math.min(MAX_COUNT, (this.uni.get(word) ?? 0) + 1);
+    const delta = nextCount - (this.uni.get(word) ?? 0);
+    this.uni.set(word, nextCount);
     this.seen.set(word, dayNumber(now));
-    this.total += 1;
-    const head = atStart ? SENT_START : prev;
-    if (head && !this.blocked.has(head)) this.addPair(this.bi, head, word);
+    this.total += delta;
+    const validPrev = prev && isValidWord(prev) ? prev : null;
+    const validPrev2 = prev2 && isValidWord(prev2) ? prev2 : null;
+    const head = atStart ? SENT_START : validPrev;
+    if (head && !this.blocked.has(head) && (head === SENT_START || !isGuarded(head))) {
+      this.addPair(this.bi, head, word);
+    }
     // A trigram context needs two real words, so SENT_START never leads
     // one: first words already have the bigram level under that token.
-    if (prev && prev2 && !this.blocked.has(prev) && !this.blocked.has(prev2)) {
-      this.addPair(this.tri, `${prev2} ${prev}`, word);
+    if (validPrev && validPrev2 && !this.blocked.has(validPrev) && !this.blocked.has(validPrev2)
+      && !isGuarded(validPrev) && !isGuarded(validPrev2)) {
+      this.addPair(this.tri, `${validPrev2} ${validPrev}`, word);
     }
-    this.log.push([word, prev ?? '', now]);
+    const loggedPrev = validPrev && !this.blocked.has(validPrev) && !isGuarded(validPrev) ? validPrev : '';
+    this.log.push([word, loggedPrev, now]);
     if (this.log.length > LOG_LIMIT) this.log.splice(0, this.log.length - LOG_LIMIT);
     if (this.total > DECAY_LIMIT) this.decay();
     this.version++;
@@ -262,11 +483,18 @@ export class PersonalModel {
   addPair(level, key, word) {
     const [, totals, index] = this.levels().find(([l]) => l === level);
     let succ = level.get(key);
-    if (!succ) level.set(key, (succ = new Map()));
-    succ.set(word, (succ.get(word) ?? 0) + 1);
-    totals.set(key, (totals.get(key) ?? 0) + 1);
+    if (!succ) {
+      if (level.size >= CTX_CAP) return;
+      level.set(key, (succ = new Map()));
+    }
+    const prev = succ.get(word) ?? 0;
+    if (prev >= MAX_COUNT) return;
+    succ.set(word, prev + 1);
+    const nextTotal = (totals.get(key) ?? 0) + 1;
+    totals.set(key, nextTotal);
     const fold = foldKey(key);
-    if (!index.has(fold)) index.set(fold, key);
+    const cur = index.get(fold);
+    if (cur === undefined || cur === key || nextTotal > (totals.get(cur) ?? 0)) index.set(fold, key);
   }
 
   // Halve everything, drop what reaches zero: old habits fade and the
@@ -394,6 +622,7 @@ export class PersonalModel {
   // Keep this word, and enroll it when it is new. Pinning a word the
   // user never typed is how the dictionary page adds one by hand.
   pin(word, now = Date.now()) {
+    if (!isValidWord(word)) return;
     this.blocked.delete(word);
     this.pinned.add(word);
     if ((this.uni.get(word) ?? 0) < PIN_COUNT) this.setCount(word, PIN_COUNT, now);
@@ -408,12 +637,85 @@ export class PersonalModel {
   // The raw count edit behind the dictionary's Advanced section. A
   // count below one forgets the word, which is the only sane reading.
   setCount(word, n, now = Date.now()) {
+    if (!isValidWord(word)) return;
     const c = Math.floor(Number(n));
     if (!Number.isFinite(c) || c < 1) { this.forget(word); return; }
-    this.uni.set(word, c);
+    if (this.uni.size >= WORDS_CAP && !this.uni.has(word)) return;
+    this.uni.set(word, Math.min(c, MAX_COUNT));
     if (!this.seen.has(word)) this.seen.set(word, dayNumber(now));
     this.total = 0;
     for (const v of this.uni.values()) this.total += v;
+    this.version++;
+  }
+
+  // Additive merge from another PersonalModel (or raw store object), so
+  // importing a backup can combine learned counts instead of wiping the
+  // current device's store. Existing pins beat incoming blocks, and
+  // existing blocks prevent incoming counts from resurrecting deleted
+  // words.
+  merge(other) {
+    const src = other instanceof PersonalModel ? other : new PersonalModel(other);
+    for (const w of src.blocked) {
+      if (!this.pinned.has(w) && (this.blocked.size < WORDS_CAP || this.blocked.has(w))) {
+        this.forget(w);
+        this.blocked.add(w);
+      }
+    }
+    for (const [w, c] of src.uni) {
+      if (this.blocked.has(w)) continue;
+      if (this.uni.size >= WORDS_CAP && !this.uni.has(w)) continue;
+      this.uni.set(w, Math.min(MAX_COUNT, (this.uni.get(w) ?? 0) + c));
+    }
+    for (const [w, d] of src.seen) {
+      if (this.uni.has(w)) this.seen.set(w, Math.max(this.seen.get(w) ?? 0, d));
+    }
+    for (const w of src.pinned) {
+      if (this.blocked.has(w)) continue;
+      if (this.pinned.size >= WORDS_CAP && !this.pinned.has(w)) continue;
+      this.pinned.add(w);
+      if ((this.uni.get(w) ?? 0) < PIN_COUNT && (this.uni.size < WORDS_CAP || this.uni.has(w))) {
+        this.uni.set(w, PIN_COUNT);
+      }
+    }
+    const mergeLevel = (target, incoming, isTri) => {
+      let pairs = 0;
+      for (const s of target.values()) pairs += s.size;
+      for (const [k, succ] of incoming) {
+        if (isTri) {
+          const cut = k.indexOf(' ');
+          if (this.blocked.has(k.slice(0, cut)) || this.blocked.has(k.slice(cut + 1))) continue;
+        } else if (k !== SENT_START && this.blocked.has(k)) {
+          continue;
+        }
+        if (target.size >= CTX_CAP && !target.has(k)) continue;
+        let cur = target.get(k);
+        if (!cur) target.set(k, (cur = new Map()));
+        for (const [w, c] of succ) {
+          if (this.blocked.has(w)) continue;
+          if (!cur.has(w) && pairs >= CTX_CAP) continue;
+          if (!cur.has(w)) pairs++;
+          cur.set(w, Math.min(MAX_COUNT, (cur.get(w) ?? 0) + c));
+        }
+        if (!cur.size) target.delete(k);
+      }
+    };
+    mergeLevel(this.bi, src.bi, false);
+    mergeLevel(this.tri, src.tri, true);
+    const seenLog = new Set(this.log.map((e) => `${e[0]}\0${e[1]}\0${e[2]}`));
+    const combined = [...this.log];
+    for (const e of src.log) {
+      if (this.blocked.has(e[0]) || (e[1] && this.blocked.has(e[1]))) continue;
+      const sig = `${e[0]}\0${e[1]}\0${e[2]}`;
+      if (!seenLog.has(sig)) {
+        seenLog.add(sig);
+        combined.push(e);
+      }
+    }
+    combined.sort((a, b) => a[2] - b[2]);
+    this.log = combined.slice(-LOG_LIMIT);
+    this.day = Math.max(this.day, src.day);
+    this.prune();
+    if (this.total > DECAY_LIMIT) this.halve();
     this.version++;
   }
 
@@ -516,6 +818,7 @@ export class Predictor {
   // arrive later via setTrigrams, lazy-loaded).
   constructor(sources) {
     this.langs = [];
+    this.accentedCs = new Map(); // folded key -> max P among accented Czech words
     const byWord = new Map(); // one entry per display word across languages
     for (const { id, words, bigrams = {}, trigrams = null } of sources) {
       // The core list's count sum is the probability denominator for
@@ -526,6 +829,10 @@ export class Predictor {
         const p = count / sum;
         const key = matchKey(word);
         if (!uniByKey.has(key)) uniByKey.set(key, p); // frequency order: first is max
+        if (id === 'cs' && stripDiacritics(word) !== word) {
+          const prev = this.accentedCs.get(key) ?? 0;
+          if (p > prev) this.accentedCs.set(key, p);
+        }
         let e = byWord.get(word);
         if (!e) byWord.set(word, (e = { word, key, p: {} }));
         e.p[id] = p;
@@ -556,6 +863,8 @@ export class Predictor {
     for (const e of this.entries) this.index(e);
     this.personal = null;
     this.personalEntries = [];
+    this.personalExtEntries = [];
+    this.pinnedCase = new Map();
     this.personalVersion = -1;
   }
 
@@ -597,6 +906,10 @@ export class Predictor {
       const p = count / lang.sum;
       const key = matchKey(word);
       if (!lang.uniByKey.has(key)) lang.uniByKey.set(key, p);
+      if (id === 'cs' && stripDiacritics(word) !== word) {
+        const prev = this.accentedCs.get(key) ?? 0;
+        if (p > prev) this.accentedCs.set(key, p);
+      }
       let e = this.byWord.get(word);
       if (!e) {
         this.byWord.set(word, (e = { word, key, p: {}, ext: true }));
@@ -617,25 +930,73 @@ export class Predictor {
     for (const lang of this.langs) lang.heads2 = new Map();
   }
 
+  // True when word is an unaccented plain-ASCII token whose folded key
+  // belongs to a much stronger accented Czech word ("dekuji" vs
+  // "děkuji", "uz" vs "už", "ted" vs "teď"), while leaving real English
+  // words ("me", "more", "plan", "let") and high-frequency Czech ASCII
+  // homographs ("ze", "dal", "ji") unblocked.
+  isStrippedCsTwin(word, ctx = {}) {
+    if (!word || stripDiacritics(word) !== word || /['’]/.test(word)) return false;
+    const low = word.toLowerCase();
+    const accP = this.accentedCs.get(matchKey(low));
+    if (!accP) return false;
+    const e = this.byWord.get(low);
+    const enP = e?.p.en ?? 0;
+    if (enP > 0) {
+      const rawPre = ctx.recent?.length ? ctx.recent : [ctx.prev2, ctx.prev].filter(Boolean);
+      const pre = rawPre.filter((x) => x && x.toLowerCase() !== low);
+      const probe = pre.length ? pre : (ctx.next && ctx.next.toLowerCase() !== low ? [ctx.next] : []);
+      if (probe.length && (this.langPosterior(probe).en ?? 0) >= 0.65) return false;
+    }
+    if (!e) return true; // pure OOV stripped twin ("dekuji", "tata", "rekl")
+    let maxPlainP = 0;
+    for (const p of Object.values(e.p)) if (p > maxPlainP) maxPlainP = p;
+    return accP >= 19 * maxPlainP;
+  }
+
   // Attach the user's PersonalModel. Its probabilities blend into
   // every candidate's score, and its repeated out-of-vocabulary words
   // become candidates of their own.
   setPersonal(model) {
     this.personal = model;
+    if (model) model.setStrippedTwinGuard((w, ctx) => this.isStrippedCsTwin(w, ctx));
     this.personalVersion = -1;
   }
 
-  // Candidate entries for learned words the static tables lack, rebuilt
-  // only when the model changed (at most once per committed word).
+  // Candidate entries for learned words the static tables lack, plus
+  // explicit casing overrides for pinned words ("OSN", "iPhone"),
+  // rebuilt only when the model changed (at most once per committed word).
   syncPersonalEntries() {
-    if (!this.personal || this.personal.version === this.personalVersion) return;
+    if (!this.personal) {
+      this.personalEntries = [];
+      this.personalExtEntries = [];
+      this.pinnedCase = new Map();
+      return;
+    }
+    if (this.personal.version === this.personalVersion) return;
     this.personalVersion = this.personal.version;
     this.personalEntries = [];
-    for (const [word, count] of this.personal.uni) {
-      if (count >= PERSONAL_MIN_COUNT && !this.known.has(word)
-        && !this.personal.blocked.has(word)) {
-        this.personalEntries.push({ word, key: matchKey(word), p: {} });
+    this.personalExtEntries = [];
+    this.pinnedCase = new Map();
+    for (const w of this.personal.pinned) {
+      if (w !== w.toLowerCase() && !this.personal.blocked.has(w)) {
+        this.pinnedCase.set(w.toLowerCase(), w);
       }
+    }
+    const extAdded = new Set();
+    for (const [word, count] of this.personal.uni) {
+      if (count < PERSONAL_MIN_COUNT || this.personal.blocked.has(word)) continue;
+      const lw = word.toLowerCase();
+      const staticEntry = this.byWord.get(word) ?? (this.pinnedCase.get(lw) === word ? this.byWord.get(lw) : null);
+      if (staticEntry) {
+        if (staticEntry.ext && !extAdded.has(staticEntry.word)) {
+          extAdded.add(staticEntry.word);
+          this.personalExtEntries.push(staticEntry);
+        }
+        continue;
+      }
+      if (word === lw && this.pinnedCase.has(lw)) continue;
+      this.personalEntries.push({ word, key: matchKey(word), p: {} });
     }
   }
 
@@ -682,16 +1043,21 @@ export class Predictor {
   // the prefix opens a message or line (it feeds the personal model's
   // SENT_START bigrams). A plain-string context is accepted as the
   // previous word, the pre-mixed calling shape.
-  predict(prefix, limit = 5, context = {}) {
+  // Top suggestions with raw scores and normalized candidate posterior
+  // probabilities (`{ word, score, prob, typo, verbatim }`), sharing the
+  // exact pipeline of predict() while exposing confidence margins for
+  // standalone autocorrect and inline completion hosts.
+  predictWithScores(prefix, limit = 5, context = {}) {
+    if (limit <= 0) return [];
     if (typeof context === 'string') context = { prev: context, recent: [context] };
     const { prev = '', prev2 = '', recent = [], start = false } = context;
-    const p = matchKey(prefix.toLowerCase());
+    const p = matchKey(prefix);
     const prior = this.langPosterior(recent);
-    const prevKey = prev ? matchKey(prev.toLowerCase()) : '';
+    const prevKey = prev ? matchKey(prev) : '';
     const succ = this.langs.map((l) => (prevKey ? l.heads.get(prevKey) : undefined));
     // context.prev2 is the word before prev, set only when the three
     // are separated by spaces alone; it addresses the trigram tables.
-    const prev2Key = prev2 ? matchKey(prev2.toLowerCase()) : '';
+    const prev2Key = prev2 ? matchKey(prev2) : '';
     const ctx2 = prev2Key && prevKey ? `${prev2Key} ${prevKey}` : '';
     const succ2 = this.langs.map((l) => (ctx2 ? l.heads2.get(ctx2) : undefined));
     // A language that HOLDS the context uses that entry's own gamma. The
@@ -721,39 +1087,44 @@ export class Predictor {
     // - empty prefix (the next-word strip): an ext entry has no pair
     //   data at all (build-ngrams.py counts a pair only when both words
     //   are core vocabulary), and its unigram probability is below
-    //   every core word's by construction. So no ext word can reach a
-    //   6-slot strip that 6000 core words compete for. Core only.
+    //   every core word's by construction. So no unlearned ext word can
+    //   reach a 6-slot strip that 6000 core words compete for. Core +
+    //   personally learned/pinned ext words only.
     // - a typed prefix: exact matches all share the first letter, so
     //   one bucket holds them. The typo branch needs entries the prefix
-    //   does NOT match, but it already skips ext entries, so scanning
-    //   coreEntries covers it. The two branches are exclusive on any
-    //   one entry (startsWith decides), so nothing is scored twice.
-    // Each pass states which branch it serves, so an entry that appears
-    // in two passes is scored once: the bucket holds the exact matches,
-    // the core pass holds the typo hypotheses, and only the personal
-    // entries (never in the bucket index) serve both.
+    //   does NOT match, and skips unlearned ext entries, so scanning
+    //   coreEntries + personalExtEntries covers it. The two branches are
+    //   exclusive on any one entry (startsWith decides), so nothing is
+    //   scored twice.
     const lists = [];
     if (p) {
-      lists.push([this.byFirst.get(p[0]) ?? [], 'exact']);
-      if (p.length > 1) lists.push([this.coreEntries, 'typo']);
+      lists.push([this.byFirst.get(p[0]) ?? [], 'exact', false]);
+      if (p.length > 1) {
+        lists.push([this.coreEntries, 'typo', false]);
+        if (this.personalExtEntries.length) lists.push([this.personalExtEntries, 'typo', true]);
+      }
     } else {
-      lists.push([this.coreEntries, 'both']);
+      lists.push([this.coreEntries, 'both', false]);
+      if (this.personalExtEntries.length) lists.push([this.personalExtEntries, 'both', true]);
     }
-    lists.push([this.personalEntries, 'both']);
+    lists.push([this.personalEntries, 'both', true]);
 
     const scored = [];
-    for (const [list, mode] of lists) {
+    let totalScore = 0;
+    for (const [list, mode, allowExtTypo] of lists) {
       for (const e of list) {
-        if (blocked?.has(e.word)) continue;
+        const casedWord = this.pinnedCase.get(e.word) ?? e.word;
+        const outWord = applyPrefixCase(casedWord, prefix);
+        if (blocked?.has(e.word) || blocked?.has(casedWord) || blocked?.has(outWord)) continue;
         let mult = 1;
         const exact = e.key.startsWith(p);
         if (exact ? mode === 'typo' : mode === 'exact') continue;
         if (!exact) {
           // Typo hypotheses: one edit inside the prefix, admitted at a
           // heavy discount. A 1-letter prefix is skipped: within one
-          // edit it would match the whole vocabulary. Ext entries are
-          // skipped too (see addWords).
-          if (p.length < 2 || e.ext || !withinOneEditPrefix(e.key, p)) continue;
+          // edit it would match the whole vocabulary. Unlearned ext
+          // entries are skipped too (see addWords).
+          if (p.length < 2 || (e.ext && !allowExtTypo) || !withinOneEditPrefix(e.key, p)) continue;
           mult = EDIT_PENALTY;
         }
         let base = 0;
@@ -762,11 +1133,7 @@ export class Predictor {
           // Backoff down the chain. A KNOWN context that misses the word
           // hands the level below its own gamma; an unknown context
           // starts at the next level undiscounted, so absent tables
-          // (trigrams not loaded yet) change nothing. Interpolation
-          // (adding the lower level instead of falling to it) was
-          // measured on 2026-08-27 and reverted: it trades 0.2pp of
-          // prefix-2 for 0.3pp of next-word hit@3, a wash that costs a
-          // level of the Swift port's simplicity.
+          // (trigrams not loaded yet) change nothing.
           const uni = e.p[this.langs[j].id] ?? 0;
           const bi = succ[j];
           const tri = succ2[j];
@@ -778,11 +1145,16 @@ export class Predictor {
         // The personal model blends in language-free: the user's own
         // words are their language, so no prior scales them down.
         if (pers) {
-          base = (1 - PERSONAL_WEIGHT) * base
-            + PERSONAL_WEIGHT * pers.prob(e.word, personalCtx);
+          const lowWord = casedWord.toLowerCase();
+          const persP = pers.prob(casedWord, personalCtx)
+            + (lowWord !== casedWord ? pers.prob(lowWord, personalCtx) : 0);
+          base = (1 - PERSONAL_WEIGHT) * base + PERSONAL_WEIGHT * persP;
         }
         const score = mult * base;
-        if (score > 0) scored.push([score, e.word, mult !== 1]);
+        if (score > 0) {
+          totalScore += score;
+          scored.push([score, outWord, mult !== 1]);
+        }
       }
     }
     scored.sort((a, b) => b[0] - a[0]);
@@ -791,15 +1163,24 @@ export class Predictor {
     // when exact candidates cannot fill the strip (a fully mistyped
     // word has nothing else), slightly out of score order by design.
     const out = [];
+    const seen = new Set();
     const capped = [];
     let typos = 0;
-    for (const [, w, isTypo] of scored) {
+    for (const [s, w, isTypo] of scored) {
+      if (seen.has(w)) continue;
       if (out.length >= limit) break;
-      if (isTypo && typos >= TYPO_SLOTS) { capped.push(w); continue; }
+      const item = { word: w, score: s, prob: totalScore > 0 ? s / totalScore : 0, typo: isTypo, verbatim: false };
+      if (isTypo && typos >= TYPO_SLOTS) { capped.push(item); continue; }
+      seen.add(w);
       if (isTypo) typos++;
-      out.push(w);
+      out.push(item);
     }
-    while (out.length < limit && capped.length) out.push(capped.shift());
+    while (out.length < limit && capped.length) {
+      const item = capped.shift();
+      if (seen.has(item.word)) continue;
+      seen.add(item.word);
+      out.push(item);
+    }
 
     // Verbatim guarantee: the literal typed word takes the last slot
     // when it did not earn one, so an out-of-vocabulary word is always
@@ -807,10 +1188,17 @@ export class Predictor {
     // echoes what the user just typed rather than proposing anything,
     // and a blocked word would otherwise become hard to type at all.
     const typed = prefix.toLowerCase();
-    if (typed.length >= 2 && !out.some((w) => w.toLowerCase() === typed)) {
+    const hasVerbatim = prefix === typed
+      ? out.some((c) => c.word.toLowerCase() === typed)
+      : out.some((c) => c.word === prefix);
+    if (typed.length >= 2 && !hasVerbatim) {
       if (out.length >= limit) out.pop();
-      out.push(prefix);
+      out.push({ word: prefix, score: 0, prob: 0, typo: false, verbatim: true });
     }
     return out;
+  }
+
+  predict(prefix, limit = 5, context = {}) {
+    return this.predictWithScores(prefix, limit, context).map((c) => c.word);
   }
 }

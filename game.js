@@ -258,9 +258,16 @@ const toLocal = (e) => {
 // Asking and both trace phases accept a stroke; 'traced' stays open so
 // the motion can be repeated as many times as the learner wants.
 const drawable = () => phase === 'asking' || phase === 'tracing' || phase === 'traced';
+let activePointerId = null;
+// Once a stroke commits a letter on center return, ignore post-commit
+// wobble and keep the drawn trace trail visible on finger lift; reset
+// on the next pointerdown so 'traced' can still be repeated cleanly.
+let strokeCommitted = false;
 
 canvas.addEventListener('pointerdown', (e) => {
   if (!drawable()) return;
+  activePointerId = e.pointerId;
+  strokeCommitted = false;
   canvas.setPointerCapture(e.pointerId);
   const { x, y } = toLocal(e);
   trail = [{ x, y }];
@@ -270,15 +277,17 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointermove', (e) => {
-  if (!drawable() || !canvas.hasPointerCapture(e.pointerId)) return;
+  if (!drawable() || strokeCommitted || !canvas.hasPointerCapture(e.pointerId)) return;
   const { x, y } = toLocal(e);
   trail.push({ x, y });
   const res = decoder.pointerMove(x, y);
   drawPad();
   // Returning to the center commits, exactly as on the keyboard. Grade
   // the first letter and stop there, so a wandering finger cannot rack
-  // up extra answers.
+  // up extra answers or overwrite a finished 'traced' verdict.
   if (res.committed?.type === 'letter') {
+    strokeCommitted = true;
+    decoder.reset();
     if (phase === 'asking') grade(res.committed);
     else gradeTrace(res.committed);
   }
@@ -287,6 +296,12 @@ canvas.addEventListener('pointermove', (e) => {
 
 canvas.addEventListener('pointerup', (e) => {
   if (!canvas.hasPointerCapture(e.pointerId)) return;
+  activePointerId = null;
+  if (strokeCommitted) {
+    strokeCommitted = false;
+    decoder.reset();
+    return;
+  }
   const { x, y } = toLocal(e);
   const res = decoder.pointerUp(x, y);
   if (res.committed?.type === 'letter') {
@@ -297,6 +312,15 @@ canvas.addEventListener('pointerup', (e) => {
     trail = [];
     drawPad();
   }
+});
+
+canvas.addEventListener('pointercancel', (e) => {
+  if (activePointerId === null || e.pointerId !== activePointerId) return;
+  activePointerId = null;
+  strokeCommitted = false;
+  decoder.reset();
+  trail = [];
+  drawPad();
 });
 
 // Prevent the browser's own scroll/zoom gestures from eating the

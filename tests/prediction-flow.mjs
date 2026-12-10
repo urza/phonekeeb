@@ -187,6 +187,128 @@ check('learning toggle off learns nothing', !off.includes('hello'),
   JSON.stringify(off));
 await page.check('#learnTyping');
 
+// --- Bug 4: deliberate capital loops preserved on chip tap -----------
+await page.waitForSelector('body[data-ext-words="1"]', { timeout: 15000 });
+
+// Build wheel stroke descriptors from urza-layout slots, adding +4
+// crossings (one extra full loop) for uppercase letters.
+async function strokesForWord(word) {
+  return page.evaluate(async (w) => {
+    const [{ buildLayout }, { slotOf }] = await Promise.all([
+      import('./layouts.js'), import('./layout.js'),
+    ]);
+    const layout = buildLayout('urza-layout');
+    const MID = { E: 0, S: 90, W: 180, N: 270 };
+    return [...w].map((ch) => {
+      const lower = ch.toLowerCase();
+      const cap = ch !== lower;
+      const slot = slotOf(layout, lower);
+      const from = MID[slot.sector];
+      const crossings = slot.crossings + (cap ? 4 : 0);
+      const span = 45 + (crossings - 1) * 90 + 25;
+      return { from, to: slot.direction === 'CW' ? from + span : from - span };
+    });
+  }, word);
+}
+
+await page.click('#clearText');
+await page.click('#forgetTyping');
+await drawStrokes(await strokesForWord('Cau'));
+const cauChips = await page.locator('#suggestions button').allTextContents();
+check('Cau offers uppercase-initial Čau chip', cauChips.includes('Čau'), JSON.stringify(cauChips));
+await page.locator('#suggestions button', { hasText: /^Čau$/ }).click();
+check('tapping Čau inserts capitalized Czech diacritic',
+  await page.locator('#output').textContent() === 'Čau ',
+  JSON.stringify(await page.locator('#output').textContent()));
+
+await page.click('#clearText');
+await drawStrokes(await strokesForWord('Im'));
+await page.locator('#suggestions button', { hasText: /^I'm$/ }).click();
+check("Im chip tap preserves uppercase I'm",
+  await page.locator('#output').textContent() === "I'm ",
+  JSON.stringify(await page.locator('#output').textContent()));
+
+await page.click('#clearText');
+await drawStrokes(await strokesForWord('CAU'));
+await page.locator('#suggestions button', { hasText: /^ČAU$/ }).click();
+check('all-caps CAU chip tap inserts ČAU',
+  await page.locator('#output').textContent() === 'ČAU ',
+  JSON.stringify(await page.locator('#output').textContent()));
+
+// --- Bug 5: 1-word settled-outcome buffer & unaccented CS guard ------
+await page.click('#clearText');
+await page.click('#forgetTyping');
+const stageBox = await page.locator('#stage').boundingBox();
+const [swx, swy] = (await page.locator('#stage').getAttribute('data-center')).split(',').map(Number);
+const scx = stageBox.x + swx;
+const scy = stageBox.y + swy;
+const eastX = scx + Math.min(stageBox.width, stageBox.height) * 0.35;
+
+for (let i = 0; i < 3; i++) {
+  await drawStrokes(await strokesForWord('zyx'));
+  await page.mouse.click(scx, scy); // space commits "zyx " into buffer
+  await page.mouse.click(eastX, scy); // E-sector backspace removes trailing space -> cancels buffer
+  // E-sector hold-glide deletes "zyx"
+  await page.mouse.move(eastX, scy);
+  await page.mouse.down();
+  await page.mouse.move(eastX - 70, scy, { steps: 5 });
+  await page.mouse.up();
+}
+// Unaccented Czech space-commits without chip taps ("uz ", "ted ")
+await drawStrokes(await strokesForWord('uz'));
+await page.mouse.click(scx, scy);
+await drawStrokes(await strokesForWord('ted'));
+await page.mouse.click(scx, scy);
+// Now commit two real English words (ending the second with double-tap period)
+// so the first settles via word N+1 and double-space ". " still queues the second.
+await drawStrokes(HEL);
+await page.locator('#suggestions button', { hasText: /^hello$/ }).click();
+await drawStrokes(await strokesForWord('help'));
+await page.mouse.click(scx, scy);
+await page.mouse.click(scx, scy); // double-tap space -> "help. "
+const settledStore = await page.evaluate(() => {
+  window.dispatchEvent(new Event('pagehide'));
+  return JSON.parse(localStorage.getItem('phonekeeb.personal') || '{}');
+});
+check('backspaced/glided slip zyx is never learned',
+  !settledStore.uni?.zyx, JSON.stringify(settledStore.uni));
+check('unaccented Czech space-commits uz/ted are not enrolled',
+  !settledStore.uni?.uz && !settledStore.uni?.ted, JSON.stringify(settledStore.uni));
+check('settled words hello and double-space-period help are learned',
+  settledStore.uni?.hello >= 1 && settledStore.uni?.help >= 1,
+  JSON.stringify(settledStore.uni));
+
+// --- Bug 6: suggestion-chip click survives async load mid-tap --------
+await page.click('#clearText');
+await page.uncheck('#trigrams');
+await drawStrokes(HEL);
+const helloBtn = page.locator('#suggestions button', { hasText: /^hello$/ });
+const btnBox = await helloBtn.boundingBox();
+await page.mouse.move(btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2);
+await page.mouse.down();
+// Trigger async loadTrigrams() while the pointer is held down on the chip.
+await page.evaluate(() => {
+  const el = document.getElementById('trigrams');
+  el.checked = true;
+  el.dispatchEvent(new Event('change'));
+});
+await page.waitForSelector('body[data-trigrams="1"]', { timeout: 10000 });
+await page.mouse.up();
+check('chip click succeeds even when async load finishes between pointerdown and pointerup',
+  await page.locator('#output').textContent() === 'hello ',
+  JSON.stringify(await page.locator('#output').textContent()));
+
+// --- Bug 11: trigram load failure surfaces in #hud -------------------
+const failCtx = await browser.newContext({ viewport: { width: 420, height: 800 } });
+const failPage = await failCtx.newPage();
+await failPage.route('**/trigrams-en.js*', (route) => route.abort('failed'));
+await failPage.goto(URL);
+await failPage.waitForSelector('body[data-trigrams="failed"]', { timeout: 10000 });
+const failHud = await failPage.locator('#hud').textContent();
+check('trigram load failure surfaces tri:... in #hud',
+  failHud.includes('tri:'), failHud);
+await failCtx.close();
+
 await page.screenshot({ path: process.env.SHOT ?? '/tmp/prediction-flow.png' });
 await browser.close();
 process.exit(failures ? 1 : 0);

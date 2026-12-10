@@ -1,6 +1,7 @@
 // Service worker: offline cache for exactly one pinned build.
 //
-// The ?v= pinning in index.html/cards.html stays the freshness
+// The ?v= pinning across all five HTML pages (index.html, cards.html,
+// game.html, dictionary.html, bench.html) stays the freshness
 // mechanism; this worker is designed around it instead of against it:
 // - BUILD below must equal the ?v= number. Bump them together.
 // - The cache holds one build's pinned URLs. Activating a new worker
@@ -9,13 +10,15 @@
 //   revalidates GitHub Pages' 10-minute HTTP cache. An online launch
 //   therefore gets the newest index (and with it the newest ?v= set)
 //   right away; the cached copy is served only when the network fails.
-const BUILD = 43;
+const BUILD = 44;
 const CACHE = `phonekeeb-b${BUILD}`;
 
-// Everything a launch needs, pinned to this build. The trigram tables
-// are deliberately absent: they are ~8.7 MB and lazy-loaded behind the
-// "Trigram data" toggle, so precaching them would defeat the toggle's
-// data saving. They are runtime-cached in the fetch handler instead.
+// Everything a launch needs, pinned to this build, including the
+// extension word lists (words-ext-*.js) so offline sessions keep full
+// 200k-word coverage and dictionary.html's typo check works offline.
+// The trigram tables stay absent: they are ~8.7 MB and lazy-loaded
+// behind the "Trigram data" toggle, so precaching them would defeat the
+// toggle's data saving. They are runtime-cached in the fetch handler.
 const ASSETS = [
   './',
   './index.html',
@@ -28,9 +31,6 @@ const ASSETS = [
   `./cards.js?v=${BUILD}`,
   `./game.js?v=${BUILD}`,
   `./dictionary.js?v=${BUILD}`,
-  // The bench page is precached but its heavy imports are not: it
-  // measures fetch and parse time, and a precached list would make
-  // that number a lie.
   `./bench.js?v=${BUILD}`,
   `./wheel-svg.js?v=${BUILD}`,
   `./qwerty-map.js?v=${BUILD}`,
@@ -48,6 +48,8 @@ const ASSETS = [
   `./prediction.js?v=${BUILD}`,
   `./words-en.js?v=${BUILD}`,
   `./words-cs.js?v=${BUILD}`,
+  `./words-ext-en.js?v=${BUILD}`,
+  `./words-ext-cs.js?v=${BUILD}`,
   `./bigrams-en.js?v=${BUILD}`,
   `./bigrams-cs.js?v=${BUILD}`,
   `./manifest.webmanifest?v=${BUILD}`,
@@ -93,13 +95,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // bench.js appends ?bench=<stamp> when timing cold network fetch +
+  // parse so neither the SW precache nor the HTTP cache shadows the
+  // measurement, and without polluting CACHE with one-off keys.
+  const url = new URL(req.url);
+  if (url.searchParams.has('bench') || req.cache === 'no-store') {
+    event.respondWith(fetch(req.url, { cache: 'no-store' }));
+    return;
+  }
+
   // Assets: cache-first. A miss (a lazy-loaded table, or a newer ?v=
   // requested while this worker is still the active one) goes to the
   // network. Store the copy only when its ?v= matches this build, so a
   // stale open page cannot plant a wrong-build entry in this cache.
   event.respondWith(
     caches.match(req).then((hit) => hit ?? fetch(req).then((res) => {
-      const v = new URL(req.url).searchParams.get('v');
+      const v = url.searchParams.get('v');
       if (res.ok && (v === null || v === String(BUILD))) {
         const copy = res.clone();
         caches.open(CACHE).then((cache) => cache.put(req, copy));

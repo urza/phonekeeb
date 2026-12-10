@@ -5,7 +5,12 @@
 // forget, block, pin, pair deletes, time decay and the v1 upgrade.
 // Plain node. Run: node tests/personal-unit.mjs
 
-import { Predictor, PersonalModel, SENT_START, withinOneEdit, dayNumber } from '../prediction.js';
+import {
+  Predictor, PersonalModel, SENT_START, MAX_WORD_LEN, MAX_IMPORT_BYTES,
+  isValidWord, validatePersonalStore, withinOneEdit, dayNumber,
+} from '../prediction.js';
+import { WORDS as WORDS_EN } from '../words-en.js';
+import { WORDS as WORDS_CS } from '../words-cs.js';
 
 let failures = 0;
 function check(name, ok, detail) {
@@ -236,5 +241,171 @@ check('two edits rejected', !withinOneEdit('teh', 'thx'));
 check('a non-adjacent swap is rejected', !withinOneEdit('abcd', 'dbca'));
 check('length gap rejected', !withinOneEdit('he', 'hello'));
 check('prefix is not one edit', !withinOneEdit('hell', 'hello123'));
+
+// --- Bug 5: unaccented Czech stripped-twin guard ---------------------
+
+const realPred = new Predictor([
+  { id: 'en', words: WORDS_EN },
+  { id: 'cs', words: WORDS_CS },
+]);
+const csGuardModel = new PersonalModel(null);
+realPred.setPersonal(csGuardModel);
+for (let i = 0; i < 3; i++) {
+  csGuardModel.learn('dekuji', { atStart: true });
+  csGuardModel.learn('tata', {});
+  csGuardModel.learn('uz', {});
+  csGuardModel.learn('ted', {});
+  csGuardModel.learn('proc', {});
+}
+check('OOV stripped Czech twins are not enrolled by learn()',
+  !csGuardModel.uni.has('dekuji') && !csGuardModel.uni.has('tata'),
+  JSON.stringify([...csGuardModel.uni]));
+check('leaked stripped Czech tokens (uz, ted, proc) are not boosted by learn()',
+  !csGuardModel.uni.has('uz') && !csGuardModel.uni.has('ted') && !csGuardModel.uni.has('proc'),
+  JSON.stringify([...csGuardModel.uni]));
+check('diacritic restoration stays #1 after unaccented space-commits',
+  realPred.predict('tata', 3)[0] === 'táta'
+    && realPred.predict('uz', 3)[0] === 'už'
+    && realPred.predict('ted', 3)[0] === 'teď',
+  JSON.stringify([realPred.predict('tata', 2), realPred.predict('uz', 2), realPred.predict('ted', 2)]));
+
+// Genuine English words and common Czech ASCII homographs must still learn.
+csGuardModel.learn('me', { prev: 'help' });
+csGuardModel.learn('more', {});
+csGuardModel.learn('ze', {});
+csGuardModel.learn('dal', {});
+check('real English and common Czech ASCII words still learn',
+  csGuardModel.uni.get('me') === 1
+    && csGuardModel.uni.get('more') === 1
+    && csGuardModel.uni.get('ze') === 1
+    && csGuardModel.uni.get('dal') === 1,
+  JSON.stringify([...csGuardModel.uni]));
+
+// Explicit pin overrides the stripped-twin guard.
+csGuardModel.pin('tata');
+csGuardModel.learn('tata', {});
+check('explicitly pinned ASCII twin can be learned', csGuardModel.uni.get('tata') === 4);
+
+// --- Bug 9: import validation, foldKey injection guard, and merge ----
+
+check('isValidWord accepts normal words and rejects spaces, controls, >24 chars',
+  isValidWord('ahoj') && isValidWord("don't") && isValidWord('je-li') && isValidWord('iPhone')
+    && !isValidWord('') && !isValidWord('a'.repeat(MAX_WORD_LEN + 1))
+    && !isValidWord('two words') && !isValidWord('bad\nword')
+    && !isValidWord(SENT_START) && !isValidWord('12345'));
+
+const injected = new PersonalModel({
+  v: 2,
+  uni: {
+    good: 3,
+    'has space': 9,
+    ['x'.repeat(25)]: 4,
+    floaty: 2.5,
+    booly: true,
+    [`bad${SENT_START}`]: 5,
+  },
+  bi: {
+    [SENT_START]: { good: 2 },
+    'injected bi': { good: 9 },
+    good: { 'bad succ': 4, ok: 2 },
+  },
+  tri: {
+    'one two': { good: 3 },
+    single: { good: 4 },
+    'one two three': { good: 4 },
+    [`${SENT_START} two`]: { good: 4 },
+  },
+});
+check('constructor drops overlong, float, bool, and space/control tokens',
+  injected.uni.size === 1 && injected.uni.get('good') === 3,
+  JSON.stringify([...injected.uni]));
+check('constructor keeps SENT_START bi head but drops space-injected bi key',
+  injected.bi.get(SENT_START)?.get('good') === 2
+    && !injected.bi.has('injected bi')
+    && injected.bi.get('good')?.get('ok') === 2
+    && !injected.bi.get('good')?.has('bad succ'),
+  JSON.stringify([...injected.bi]));
+check('constructor keeps only valid two-word tri contexts',
+  injected.tri.size === 1 && injected.tri.get('one two')?.get('good') === 3,
+  JSON.stringify([...injected.tri]));
+
+const expectThrows = (fn) => {
+  try { fn(); return false; } catch { return true; }
+};
+check('validatePersonalStore accepts valid store',
+  validatePersonalStore(JSON.stringify(full)).uni.get('svete') === 1);
+check('validatePersonalStore rejects wrong version',
+  expectThrows(() => validatePersonalStore('{"v":3,"uni":{}}')));
+check('validatePersonalStore rejects space inside bi key',
+  expectThrows(() => validatePersonalStore('{"v":2,"bi":{"a b":{"c":1}}}')));
+check('validatePersonalStore rejects SENT_START inside tri key',
+  expectThrows(() => validatePersonalStore(JSON.stringify({ v: 2, tri: { [`${SENT_START} b`]: { c: 1 } } }))));
+check('validatePersonalStore rejects non-integer and non-positive counts',
+  expectThrows(() => validatePersonalStore('{"v":2,"uni":{"ahoj":1.5}}'))
+    && expectThrows(() => validatePersonalStore('{"v":2,"uni":{"ahoj":0}}')));
+check('validatePersonalStore rejects >24 char word tokens',
+  expectThrows(() => validatePersonalStore(JSON.stringify({ v: 2, uni: { ['a'.repeat(25)]: 1 } }))));
+check('validatePersonalStore rejects payloads above MAX_IMPORT_BYTES',
+  expectThrows(() => validatePersonalStore(' '.repeat(MAX_IMPORT_BYTES + 10))));
+
+const baseStore = new PersonalModel(null);
+baseStore.learn('ahoj', { atStart: true, now: 1000 });
+baseStore.learn('svete', { prev: 'ahoj', now: 2000 });
+baseStore.block('spam');
+baseStore.pin('keepme');
+
+const incomingStore = new PersonalModel({
+  v: 2,
+  day: dayNumber(now) + 5,
+  uni: { ahoj: 4, novy: 2, spam: 9 },
+  seen: { ahoj: dayNumber(now) + 5, novy: dayNumber(now) + 3 },
+  bi: { ahoj: { svete: 5 }, spam: { ahoj: 3 } },
+  tri: { 'ahoj svete': { ted: 2 } },
+  blocked: ['keepme', 'badword'],
+  pinned: ['OSN'],
+  log: [['novy', 'ahoj', 3000]],
+});
+baseStore.merge(incomingStore);
+check('merge sums unigrams and bigrams additively',
+  baseStore.uni.get('ahoj') === 5 && baseStore.uni.get('novy') === 2
+    && baseStore.bi.get('ahoj')?.get('svete') === 6
+    && baseStore.tri.get('ahoj svete')?.get('ted') === 2);
+check('merge respects existing block and protects existing pin',
+  !baseStore.uni.has('spam') && !baseStore.bi.has('spam')
+    && baseStore.pinned.has('keepme') && !baseStore.blocked.has('keepme')
+    && baseStore.blocked.has('badword') && baseStore.pinned.has('OSN')
+    && baseStore.uni.get('OSN') >= 3);
+check('merge combines history in chronological order',
+  baseStore.log.length === 3 && baseStore.log[2][0] === 'novy');
+
+// English sentence context allows English words colliding with stripped Czech keys ("mate", "ted")
+// while unaccented Czech trigram contexts never shadow accented trigrams.
+const ctxGuardModel = new PersonalModel(null);
+realPred.setPersonal(ctxGuardModel);
+ctxGuardModel.learn('mate', { prev: 'thanks', recent: ['thanks'] });
+ctxGuardModel.learn('said', { prev: 'mate', prev2: 'thanks', recent: ['thanks', 'mate'] });
+check('English context learns English words colliding with stripped Czech twins and their bigrams',
+  ctxGuardModel.uni.get('mate') === 1 && ctxGuardModel.bi.get('mate')?.get('said') === 1,
+  JSON.stringify({ uni: [...ctxGuardModel.uni], bi: [...ctxGuardModel.bi] }));
+
+ctxGuardModel.learn('jdu', { prev: 'uz', prev2: 'ja', recent: ['ja', 'uz'] });
+for (let i = 0; i < 3; i++) ctxGuardModel.learn('vím', { prev: 'už', prev2: 'já', recent: ['já', 'už'] });
+check('unaccented stripped Czech tokens do not pollute personal trigrams or shadow accented trigrams',
+  !ctxGuardModel.tri.has('ja uz')
+    && ctxGuardModel.tri.get('já už')?.get('vím') === 3
+    && ctxGuardModel.prob('vím', { prevKey: 'uz', prev2Key: 'ja' }) > 0.9,
+  JSON.stringify({ tri: [...ctxGuardModel.tri.keys()], p: ctxGuardModel.prob('vím', { prevKey: 'uz', prev2Key: 'ja' }) }));
+
+const blockedInRaw = new PersonalModel({
+  v: 2,
+  uni: { ok: 2, bad: 5 },
+  bi: { bad: { ok: 3 }, ok: { bad: 2 } },
+  tri: { 'bad ok': { ok: 2 }, 'ok ok': { bad: 2 } },
+  blocked: ['bad'],
+  log: [['bad', 'ok', 100], ['ok', 'bad', 200], ['ok', '', 300]],
+});
+check('constructor scrubs blocked words from bi, tri, and history log',
+  !blockedInRaw.uni.has('bad') && blockedInRaw.bi.size === 0 && blockedInRaw.tri.size === 0
+    && blockedInRaw.log.length === 1 && blockedInRaw.log[0][0] === 'ok');
 
 process.exit(failures ? 1 : 0);

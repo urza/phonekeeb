@@ -11,9 +11,14 @@
 // Every mutation happens in PersonalModel (prediction.js), which is
 // DOM-free and ports to Swift. This file only decides what to show.
 
-import { PersonalModel, SENT_START, matchKey, withinOneEdit } from './prediction.js';
+import {
+  PersonalModel, SENT_START, MAX_IMPORT_BYTES,
+  isValidWord, matchKey, validatePersonalStore, withinOneEdit,
+} from './prediction.js';
 import { WORDS as WORDS_EN } from './words-en.js';
 import { WORDS as WORDS_CS } from './words-cs.js';
+import { WORDS_EXT as WORDS_EXT_EN } from './words-ext-en.js';
+import { WORDS_EXT as WORDS_EXT_CS } from './words-ext-cs.js';
 
 const PERSONAL_KEY = 'phonekeeb.personal';
 const ROW_CAP = 300; // rows rendered per view. A phone cannot usefully
@@ -91,8 +96,13 @@ $('toastUndo').addEventListener('click', () => {
 
 // ------------------------------------------------------------- suspects
 
-// The static vocabulary folded to match keys, with the best spelling and
-// count per key. Only the typo check reads it.
+// The core vocabulary folded to match keys, with the best spelling and
+// count per key, plus a full membership Set that also includes the
+// extension tiers (words-ext-en.js and words-ext-cs.js). Keeping the
+// candidate scan on core keys keeps "probable target" suggestions limited
+// to common words and fast, while checking membership against core + ext
+// stops valid extension words ("dalším", "pracovala", "playlist") from
+// being falsely flagged as typos of core inflections.
 const known = new Map();
 for (const [word, count] of [...WORDS_EN, ...WORDS_CS]) {
   const k = matchKey(word);
@@ -100,6 +110,10 @@ for (const [word, count] of [...WORDS_EN, ...WORDS_CS]) {
   if (!cur || cur.count < count) known.set(k, { word, count });
 }
 const knownKeys = [...known.keys()];
+const knownVocab = new Set(knownKeys);
+for (const [word] of [...WORDS_EXT_EN, ...WORDS_EXT_CS]) {
+  knownVocab.add(matchKey(word));
+}
 
 // Does this learned word look like a typo of a real one? A word the
 // static vocabulary does not know, typed once or twice, one edit from a
@@ -107,7 +121,7 @@ const knownKeys = [...known.keys()];
 // meant to be, or null.
 function suspectOf(word) {
   const k = matchKey(word);
-  if (k.length < SUSPECT_MIN_LEN || known.has(k)) return null;
+  if (k.length < SUSPECT_MIN_LEN || knownVocab.has(k)) return null;
   let best = null;
   let bestCount = 0;
   for (const cand of knownKeys) {
@@ -360,13 +374,25 @@ function renderWords() {
     frag.append(emptyWords());
     return frag;
   }
+  // If the search box holds an explicitly cased word ("OSN", "iPhone")
+  // that is not yet in the store as typed, offer to pin that exact
+  // casing even when a lowercase form matched the search.
+  if (wordFilter !== 'blocked' && rawQuery && rawQuery !== rawQuery.toLowerCase()
+    && rawQuery.length >= 2 && isValidWord(rawQuery) && !model.uni.has(rawQuery)) {
+    const cased = rawQuery;
+    const addBox = el('div', 'actions bulk');
+    addBox.append(button(`Add "${cased}"`, '', () => act(`Added ${cased}`, () => model.pin(cased))));
+    frag.append(addBox);
+  }
   // Typos arrive in batches, so cleaning them one at a time is the wrong
-  // unit of work. Undo covers the whole batch as one action.
+  // unit of work. Bulk cleanup calls forget() rather than block() so a
+  // rare valid word caught in the batch is never permanently suppressed
+  // across static and personal suggestions. Undo covers the whole batch.
   if (wordFilter === 'suspects' && rows.length > 1) {
     const bulk = el('div', 'actions bulk');
     bulk.append(button(`Delete all ${rows.length}`, 'danger',
       () => act(`Deleted ${rows.length} words`, () => {
-        for (const r of rows) model.block(r.word);
+        for (const r of rows) model.forget(r.word);
       })));
     frag.append(bulk);
   }
@@ -380,11 +406,12 @@ function renderWords() {
 
 // Nothing found, but the search box holds a word: offer to add it. This
 // is the only place a word is added by hand, and pinning is what adds it.
+// Explicit uppercase ("OSN", "iPhone") is preserved as typed.
 function emptyWords() {
-  if (!rawQuery || !/^[\p{L}'’]{2,24}$/u.test(rawQuery)) {
+  if (wordFilter === 'blocked' || !rawQuery || rawQuery.length < 2 || !isValidWord(rawQuery)) {
     return note(wordFilter === 'blocked' ? 'No blocked words.' : 'Nothing here.');
   }
-  const word = rawQuery.toLowerCase();
+  const word = rawQuery;
   const wrap = el('div', 'actions');
   wrap.append(button(`Add "${word}"`, '', () => act(`Added ${word}`, () => model.pin(word))));
   return wrap;
@@ -566,17 +593,28 @@ $('downloadJson').addEventListener('click', () => {
   URL.revokeObjectURL(url);
 });
 
-$('importFile').addEventListener('change', async (e) => {
+async function handleFileImport(e, mode) {
   const file = e.target.files?.[0];
-  if (!file) return;
-  try {
-    const data = JSON.parse(await file.text());
-    act('Store replaced', () => { model = new PersonalModel(data); });
-  } catch {
-    showToast('That file is not a valid store');
-  }
   e.target.value = '';
-});
+  if (!file) return;
+  if (file.size > MAX_IMPORT_BYTES) {
+    showToast(`File is too large (max ${MAX_IMPORT_BYTES / (1024 * 1024)} MB)`);
+    return;
+  }
+  try {
+    const incoming = validatePersonalStore(await file.text());
+    if (mode === 'merge') {
+      act('Store merged', () => { model.merge(incoming); });
+    } else {
+      act('Store replaced', () => { model = incoming; });
+    }
+  } catch (err) {
+    showToast(`Invalid store: ${err.message}`);
+  }
+}
+
+$('importFile').addEventListener('change', (e) => handleFileImport(e, 'replace'));
+$('mergeFile').addEventListener('change', (e) => handleFileImport(e, 'merge'));
 
 $('clearLog').addEventListener('click', () => act('History cleared', () => model.clearLog()));
 $('forgetAll').addEventListener('click',
@@ -587,15 +625,23 @@ $('rawLoad').addEventListener('click', () => {
   $('rawMsg').textContent = '';
 });
 
-$('rawApply').addEventListener('click', () => {
+function applyRawStore(mode) {
   try {
-    const data = JSON.parse($('raw').value);
-    act('Store replaced', () => { model = new PersonalModel(data); });
-    $('rawMsg').textContent = 'Applied.';
+    const incoming = validatePersonalStore($('raw').value);
+    if (mode === 'merge') {
+      act('Store merged', () => { model.merge(incoming); });
+      $('rawMsg').textContent = 'Merged.';
+    } else {
+      act('Store replaced', () => { model = incoming; });
+      $('rawMsg').textContent = 'Applied.';
+    }
   } catch (err) {
-    $('rawMsg').textContent = `Not valid JSON: ${err.message}`;
+    $('rawMsg').textContent = `Invalid store: ${err.message}`;
   }
-});
+}
+
+$('rawMerge').addEventListener('click', () => applyRawStore('merge'));
+$('rawApply').addEventListener('click', () => applyRawStore('replace'));
 
 // ----------------------------------------------------------------- wiring
 
