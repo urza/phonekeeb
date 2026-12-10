@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { Predictor, matchKey } from '../prediction.js';
 import {
   WORDS as LISTS, WORDS_EXT as LISTS_EXT, BIGRAMS as BIGRAMS_MAP,
-  TRIGRAMS as TRIGRAMS_MAP, WORDS_DIR,
+  TRIGRAMS as TRIGRAMS_MAP, MINI_LM, attachNeuralModels, WORDS_DIR,
 } from './load-words.mjs';
 import {
   mulberry32, mcnemarTest, pairedBootstrapMeanCI, pairedBootstrapRatioCI,
@@ -224,6 +224,8 @@ async function collectHeldOut(file, lang, coreVocab, fullVocab) {
     let aPrev = '';
     let aPrev2 = '';
     const aSeen = [];
+    const rawSeen = [];
+    const useTextBefore = process.env.NO_TEXT_BEFORE !== '1';
 
     for (const wt of line.split(/\s+/)) {
       if (!wt) continue;
@@ -231,10 +233,12 @@ async function collectHeldOut(file, lang, coreVocab, fullVocab) {
         cPrev = null; cPrev2 = null;
         fPrev = null; fPrev2 = null;
         aPrev = ''; aPrev2 = '';
+        rawSeen.push(wt);
         continue;
       }
       const { tok, trail } = stripEdges(wt);
       const broke = [...trail].some((c) => CLAUSE_END.has(c));
+      const textBefore = useTextBefore ? rawSeen.join(' ') : undefined;
 
       if (isStructuralWord(lang, tok)) {
         while (pAll < schedAll.length && schedAll[pAll] === iAll) {
@@ -242,6 +246,7 @@ async function collectHeldOut(file, lang, coreVocab, fullVocab) {
             prev: aPrev,
             prev2: aPrev2,
             recent: aSeen.slice(-RECENT),
+            textBefore,
             target: tok,
           });
           pAll++;
@@ -258,7 +263,7 @@ async function collectHeldOut(file, lang, coreVocab, fullVocab) {
       if (coreVocab.has(tok)) {
         if (cPrev !== null) {
           while (pCore < schedCore.length && schedCore[pCore] === iCore) {
-            corePairs.push({ prev: cPrev, prev2: cPrev2 ?? '', recent: cSeen.slice(-RECENT), target: tok });
+            corePairs.push({ prev: cPrev, prev2: cPrev2 ?? '', recent: cSeen.slice(-RECENT), textBefore, target: tok });
             pCore++;
           }
           iCore++;
@@ -274,7 +279,7 @@ async function collectHeldOut(file, lang, coreVocab, fullVocab) {
       if (fullVocab && fullVocab.has(tok)) {
         if (fPrev !== null) {
           while (pFull < schedFull.length && schedFull[pFull] === iFull) {
-            fullPairs.push({ prev: fPrev, prev2: fPrev2 ?? '', recent: fSeen.slice(-RECENT), target: tok });
+            fullPairs.push({ prev: fPrev, prev2: fPrev2 ?? '', recent: fSeen.slice(-RECENT), textBefore, target: tok });
             pFull++;
           }
           iFull++;
@@ -286,6 +291,7 @@ async function collectHeldOut(file, lang, coreVocab, fullVocab) {
         fPrev = null;
         fPrev2 = null;
       }
+      rawSeen.push(wt);
     }
   });
   return { corePairs, fullPairs, allTokens, cov, nCore };
@@ -346,8 +352,8 @@ function evalPairs(label, predictor, pairs, { withKss = false } = {}) {
   } : null;
 
   const rng = mulberry32(SEED);
-  for (const { prev, prev2, recent, target } of pairs) {
-    const ctx = { prev, prev2, recent };
+  for (const { prev, prev2, recent, textBefore, target } of pairs) {
+    const ctx = { prev, prev2, recent, textBefore };
     const chips0 = predictor.predict('', LIMIT, ctx);
     record('next-word', chips0, target);
     const key = matchKey(target);
@@ -496,15 +502,18 @@ const report = {
 
 if (hasTri && EXT) {
   const label = langs.length > 1 ? 'mixed-' : '';
+  const hasLm = langs.some((l) => Boolean(MINI_LM[l]));
+  const lmSuffix = hasLm ? '+lm' : '';
   const extPredictor = new Predictor(
     langs.map((l) => ({ ...sources[l], trigrams: TRIGRAMS_MAP[l] })),
   );
   for (const lang of langs) extPredictor.addWords(lang, EXT[lang]);
+  if (hasLm) attachNeuralModels(extPredictor);
   for (const lang of langs) {
-    const coreRes = evalPairs(`${label}${lang}+tri+ext (core pairs)`, extPredictor, heldOut[lang].corePairs);
-    const fullRes = evalPairs(`${label}${lang}+tri+ext (full-vocab pairs)`, extPredictor, heldOut[lang].fullPairs);
+    const coreRes = evalPairs(`${label}${lang}+tri+ext${lmSuffix} (core pairs)`, extPredictor, heldOut[lang].corePairs);
+    const fullRes = evalPairs(`${label}${lang}+tri+ext${lmSuffix} (full-vocab pairs)`, extPredictor, heldOut[lang].fullPairs);
     const allRes = evalPairs(
-      `${label}${lang}+tri+ext (all held-out tokens, paired KSS)`,
+      `${label}${lang}+tri+ext${lmSuffix} (all held-out tokens, paired KSS)`,
       extPredictor,
       heldOut[lang].allTokens,
       { withKss: true },

@@ -534,6 +534,165 @@ The two Czech game cases stay on the record as the thing counting cannot do.
 When the strip has to know that "vykoupat a" wants another infinitive, only
 the transformers got it right.
 
+## Stage 4: Shipped StripedLM in mini-lm.js (2026-12-10)
+
+Acted on Item 2 above (`tools/train-mini-lm.py`, `mini-lm.js`, `prediction.js`,
+`lm-en.bin`, `lm-cs.bin`). Rather than training one shared vocabulary where
+English and Czech compete for output rows, two compact per-language word-level
+`StripedLM` models sit behind `Predictor`'s existing sticky HMM language
+posterior and mix linearly in probability space with the Stage 3 n-gram and
+SymSpell scorer (`0.55 * P_neural(w | ctx) + 0.45 * P_ngram(w | ctx)`).
+
+### Architecture and training setup
+
+- **Corpus and zero-leakage split**: encoded directly from the 400 MiB
+  OpenSubtitles dumps (`tools/corpus/os-{en,cs}-419430400.txt.gz`), strictly
+  skipping every 100th line (`HOLDOUT_MOD = 100`, matching `build-ngrams.py`,
+  `build-trigrams.py`, and `eval-prediction.mjs`) and holding out
+  `idx % 1000 == 1` as a clean 0.1% validation perplexity slice (`339.4M` EN
+  and `291.8M` CS non-holdout training tokens). Stripped-ASCII Czech subtitle
+  uploads (`ja`, `uz`, `neni`, `nevim`, `proc`, `kdyz`, ...) are dropped at
+  corpus prep so unaccented noise does not pollute Czech context weights.
+- **Punctuated 48-token context**: preserves `<bos>`, `<num>`, and clause
+  punctuation (`. , ? !`) in the input window, joins multi-cue sentences, and
+  applies 15% comma-drop augmentation so predictions hold in both punctuated
+  prose and unpunctuated chat.
+- **`StripedLM` causal block**: 6 blocks, hidden dimension `128`, 4 query
+  heads and 2 key-value heads (`GQA` with shift-invariant `RoPE`,
+  `theta = 10000`), SwiGLU FFN dimension `384`, 4-tap segment-masked causal
+  depthwise `conv1d` (`conv_k = 4`), `RMSNorm`, residual projection init
+  scaling `1 / sqrt(2 * layers)`, and log-unigram output bias initialization.
+- **Foldable character 3-to-5-gram `MorphBag`**: during training, token
+  embeddings add a normalized sum over `32768` FNV-1a hashed character
+  3-to-5-gram buckets (`<word>`). Rare Czech inflections share stem and case
+  vectors throughout training. At export, `fold_morphology_()` adds the bag
+  vectors directly into `tok_emb.weight`, costing **0 extra bytes and 0 extra
+  runtime FLOPs**.
+- **Calibrated `<unk>` output class**: fixes the earlier `ignore_index = UNK`
+  bug. `<unk>` (`ID = 0`) is trained as a genuine output target over words
+  outside the neural vocabulary cut while non-word context tokens
+  (`<bos>, <num>, . , ? !` at `V_out .. V_out + 5`) are masked out of the
+  output softmax. At runtime, `Predictor` allocates `P(<unk> | ctx)` across
+  the remaining `75k` EN / `400k` CS extension tail as
+  `P(<unk> | ctx) * P_uni(w) / P_uni_tail * unkScale` (`unkScale = 1.0`).
+- **Training run**: `3600` steps per language (`batch = 192, block = 48`,
+  `33.2M` tokens each, `AdamW` + `OneCycleLR` peak `4e-3`, `bfloat16`
+  autocast across 16 CPU threads on Ryzen 9 9950X: `37 min` EN, `54 min` CS).
+- **Binary format (`MLM1`) and JS parity**: exported as `gzip -9` `.bin`
+  files (`lm-en.bin` and `lm-cs.bin`) with no embedded string list (binding
+  to `Predictor`'s rank-ordered static word lists via FNV-1a checksum
+  `vocabFnv`). Verified Python-to-JS numerical parity in `mini-lm.js`:
+  `max |dh| <= 3.58e-7`, `max |dlse| <= 1.07e-6`, `max |dp| <= 5.36e-7`.
+
+| Model | Vocab | Runtime params (+folded morph) | Validation `ppl(all)` / `ppl(iv)` | INT8 `.bin` (gz) | INT4-g32 `.bin` (gz) |
+|---|---:|---:|---:|---:|---:|
+| `lm-en.bin` | `20,479` (`99.1%` mass) | `3.83M` (`+4.19M`) | `104.8` / `107.2` (INT8 `104.80`, INT4 `106.87`) | **`3.48 MiB`** (`3.74 MiB` raw) | `2.37 MiB` (`2.60 MiB` raw) |
+| `lm-cs.bin` | `32,767` (`95.0%` mass) | `5.41M` (`+4.19M`) | `173.4` / `222.8` (INT8 `173.44`, INT4 `176.71`) | **`4.98 MiB`** (`5.28 MiB` raw) | `3.17 MiB` (`3.47 MiB` raw) |
+
+### Controlled Czech architecture and feature ablations
+
+All 10 arms below were trained on the exact same Czech budget (`vocab = 24575`,
+`dim = 128`, `layers = 4`, `batch = 128`, `block = 48`, `600` steps = `3.69M`
+tokens) and evaluated both by validation perplexity and by held-out Czech
+`KSS@6` when mixed with the Stage 3 `Predictor` (`alpha = 0.35`, Stage 3
+baseline `42.05%`):
+
+| Arm | Configuration | `dev_ppl(all)` | `dev_ppl(iv)` | CS Held-Out `KSS@6` (`alpha = 0.35`) | Finding |
+|---|---|---:|---:|---|---|
+| `A0` | Pre-norm `GPT` + `ignore_index=UNK` + strip punct + zero bias | `842.4` | `467.1` | n/a (GPT baseline) | Legacy failure mode: `<unk>` (`10.8%` of tokens) collapses |
+| `A1` | Pre-norm `GPT` + calibrated `<unk>` + strip punct + zero bias | `345.6` | `497.8` | n/a (GPT baseline) | `-59.0%` full-stream perplexity vs `A0` |
+| `A2` | `StripedLM` + calibrated `<unk>` + strip punct + zero bias | `359.2` | `518.5` | `45.12%` (`+3.07pp`, `p = 4.4e-19`) | Half the KV cache (`GQA 4/2`) |
+| `A3` | `A2` + log-unigram output bias | `276.9` | `389.5` | `45.73%` (`+3.69pp`, `p = 3.1e-24`) | `-22.9%` ppl and `+0.62pp` `KSS@6` |
+| `A4` | `A3` + clause punctuation (`. , ? !`) and `<num>` context | `258.4` | `364.2` | `46.03%` (`+3.98pp`, `p = 9.2e-38`) | `-6.7%` ppl and `+0.30pp` `KSS@6` |
+| `A5` | `A4` + foldable `32k` char 3-to-5-gram `MorphBag` (`3.63 MiB` INT8) | **`223.9`** | **`310.4`** | **`46.83%` (`+4.78pp`, `p = 5.4e-46`)** | `-13.4%` ppl, `+0.80pp` `KSS@6`, 0 runtime bytes/FLOPs |
+| `A5-int4` | `A5` exported in `INT4-group32` (`2.28 MiB` gz) | `225.3` | `312.4` | `46.78%` (`+4.74pp`, `p = 6.8e-45`) | `-37.2%` payload for `-0.05pp` `KSS@6` |
+| `A6` | `A5` minus causal `conv1d` (`conv_k = 0`) | `224.6` | `311.3` | `46.86%` (`+4.81pp`) | Negative ablation: removing `conv1d` hurts `dev_ppl` by `+0.7` |
+| `A7` | Pre-norm `GPT` with full features (bias + punct + `32k` `MorphBag`) | `237.2` | `330.5` | n/a | `StripedLM` (`A5`) beats `GPT` (`A7`) by `-5.6%` ppl (`-6.1%` iv) |
+| `A8` | `A5` with `ignore_index=UNK` at full frontier | `321.7` | `313.2` | `46.95%` (`+367/-83` vs `+357/-73`) | Negative ablation: `+43.7%` worse `ppl(all)`, `+10` more top-1 losses |
+
+### Mixing sweeps and negative ablations on the full 6-layer models
+
+1. **Probability-space linear mix beats log-linear pooling**: across
+   `alpha = 0.20 .. 0.60`, linear interpolation
+   `(1 - alpha) * P_ngram + alpha * P_neural` consistently beats log-linear
+   pooling `P_ngram^(1 - alpha) * P_neural^alpha` by `+0.36pp` to `+1.55pp`
+   EN `KSS@6` and `+0.50pp` to `+2.11pp` CS `KSS@6`, and reaches `10/15` on
+   the Prediction Game where log-linear stalls at `8/15` to `9/15` (missing
+   `#10 kuře`). Log-linear pooling punishes candidates whenever either model
+   assigns low mass, whereas linear addition lets a high-confidence semantic
+   hit from `StripedLM` (`zaplavat`, `kuře`) surface even when pruned n-grams
+   backed off.
+2. **`alpha` sweep (`0.10 .. 0.80`)**:
+   - Stage 3 (`alpha = 0.00`): `52.02%` EN / `42.05%` CS `KSS@6`, `8/15` game.
+   - `alpha = 0.10`: `55.53%` EN (`+3.51pp`), `46.70%` CS (`+4.65pp`), `8/15` game.
+   - `alpha = 0.20`: `56.20%` EN (`+4.18pp`), `47.61%` CS (`+5.56pp`), `10/15` game.
+   - `alpha = 0.40`: `56.94%` EN (`+4.92pp`), `48.53%` CS (`+6.48pp`), `10/15` game.
+   - `alpha = 0.55` (shipped default): **`57.28%` EN (`+5.25pp`)**, **`49.07%` CS (`+7.03pp`)**, **`10/15` game** (`#10 kuře` rises from rank 6 to rank 5).
+   - `alpha = 0.60`: `57.35%` EN (`+5.33pp`), `49.13%` CS (`+7.09pp`, peak CS McNemar `chi2 = 302.89`), `10/15` game.
+   - `alpha = 0.80`: `57.54%` EN (`+5.51pp`), `49.39%` CS (`+7.34pp`), `10/15` game, at the cost of rising top-1 McNemar losses against exact short-range n-grams (`-158` EN / `-129` CS vs `-98` EN / `-84` CS at `0.55`). `NEURAL_ALPHA = 0.55` keeps strong n-gram precision while capturing almost the entire `KSS@6` gain and `10/15` game hits.
+3. **Full punctuated `textBefore` vs 8-word unpunctuated `recent` (`NO_TEXT_BEFORE = 1`)**:
+   dropping `textBefore` costs `-0.34pp` EN `KSS@6` (`57.08% -> 56.74%`) and
+   `-0.31pp` CS `KSS@6` (`48.76% -> 48.45%`) at `alpha = 0.45`.
+4. **`unkScale` sweep (`0.25 .. 2.00`)**: CS `KSS@6` peaks at `unkScale = 1.00`
+   (`48.76%` at `alpha = 0.45` vs `48.73%` at `0.25` and `48.63%` at `2.00`),
+   confirming that calibrated `P(<unk> | ctx) / P_uni_tail` needs no post-hoc
+   fudge factor.
+5. **Cross-language probability-scale match**: skipping the suppressed
+   language's neural forward pass below `prior = 0.06` saves half of commit
+   compute, but leaving that language on `CTX_MISS`-discounted `pNgram`
+   alone regressed 4-letter code-switched completions (`exp4-cross-lang-reach`
+   `-3.25pp`). Matching its skipped neural branch to unigram `P_uni`
+   (`(1 - alpha) * pNgram + alpha * P_uni`) turned `exp4-cross-lang-reach`
+   into `+8.25pp` (`10.00% -> 18.25%`, `p = 2.1e-9`) while keeping 1-letter
+   EN intrusion in settled CS down at `0.53%`.
+
+### Incremental JS runtime and MLM1 binary layout (`mini-lm.js`)
+
+- **`MLM1` binary format**: 64-byte little-endian header (`magic = "MLM1"`,
+  `version = 1`, `arch = 1`, `quantBits = 8 | 4`, `nWords`, `dim`, `layers`,
+  `nHeads`, `nKvHeads`, `ffnDim`, `block`, `convK`, `vocabFnv`, `unkTailMass`,
+  `ropeTheta`, `extInUnkShare`), followed by 4-byte-aligned `Float16` output
+  biases, `Float32` `RMSNorm` and causal `conv1d` taps, and per-row `INT8`
+  (or `INT4-group32`) weight matrices with `Float16` scales. Pre-compressed
+  with `gzip -9` under `.bin` filenames (`lm-en.bin`, `lm-cs.bin`) so static
+  hosts and `sw.js` store the compressed bytes directly while `loadMiniLM`
+  streams them through `DecompressionStream('gzip')`.
+- **Two-tier context caching**: context tokens change only when a word or
+  punctuation mark commits, not on in-word keystrokes. `MiniLM` maintains
+  position-indexed `uHistory[L][block * D]`, `kCache[L][block * kvDim]`, and
+  `vCache[L][block * kvDim]` buffers alongside cached `(hLast, lse, probs,
+  hotExtIds)` for the active committed string (`lastTextBefore`):
+  - Committing one word advances `pos` by one step (`_stepAt(pos, id)` +
+    `_computeVocabProbs()`), taking `~2.68 ms` in Chromium (and prefetched on
+    center `pointerdown` before the user completes the first letter loop).
+  - Backspacing into an earlier word rolls `cachedLen` back in `O(1)` without
+    re-encoding the prefix of the paragraph.
+  - Every keystroke inside the word (`"p"`, `"pr"`, `"pra"`) hits
+    `lastTextBefore` in `O(1)` and reads `probs` directly (`0.19 ms` mean per
+    strip in Chromium), while `hotExtIds` (`id > 3000` with `P_neural >= 5e-4`)
+    ensures strongly predicted extension words (`zaplavat`, `kuře`) are never
+    clipped by unigram prefix-bucket caps.
+
+### Final Stage 4 benchmark summary (`NEURAL_ALPHA = 0.55`, INT8)
+
+- **Held-out OpenSubtitles (`tools/eval-prediction.mjs`, 400 MiB, `n = 4000` paired all-token items)**:
+  - **English `KSS@6`**: `52.02% -> 57.28%` (**`+5.25pp`**, 95% CI `[+4.87pp, +5.69pp]`, combined top-1 McNemar `+493/-98`, `chi2 = 264.00`, `p = 2.7e-64`). Core-pair hit@1/hit@3 reaches `25.0 / 41.5` next-word, `74.8 / 90.5` prefix-2, `42.8 / 59.6` typo-2.
+  - **Czech `KSS@6`**: `42.05% -> 49.07%` (**`+7.03pp`**, 95% CI `[+6.52pp, +7.56pp]`, combined top-1 McNemar `+503/-84`, `chi2 = 299.08`, `p = 1.0e-73`). Core-pair hit@1/hit@3 reaches `25.1 / 39.1` next-word, `70.7 / 87.6` prefix-2, `37.6 / 55.0` typo-2 (beating both 5.56 MB KenLM `66.0 / 85.4` and 3.46 GB `Czech-GPT-2-XL` `58.7 / 78.5`).
+- **All 14 targeted Stage 3 slices (`tools/eval-stage3.mjs`, zero regressions)**:
+  - Shadowed exact n-gram heads `KSS@6`: EN `58.05% -> 63.04%` (`+4.99pp`), CS `45.52% -> 56.01%` (`+10.49pp`).
+  - Plain-ASCII previous word `KSS@6`: EN `59.39% -> 63.19%` (`+3.80pp`), CS `45.04% -> 52.88%` (`+7.84pp`).
+  - Full-key homograph disambiguation `hit@1`: EN `92.80% -> 97.60%` (`+4.80pp`, `p = 2.9e-12`), CS `86.30% -> 90.60%` (`+4.30pp`, `p = 5.7e-6`).
+  - Non-core extension targets `KSS@6`: EN `39.38% -> 47.45%` (`+8.07pp`, `prefix-3 hit@1 +19.08pp`), CS `31.08% -> 42.65%` (`+11.58pp`, `prefix-3 hit@1 +19.44pp`).
+  - Bilingual stream `KSS@6`: `49.86% -> 55.21%` (`+5.35pp`); cognate & start `KSS@6`: `46.36% -> 53.61%` (`+7.25pp`).
+  - Settled CS short-prefix `KSS@6`: `45.75% -> 55.18%` (`+9.43pp`, 1-letter EN intrusion `0.53%`); 4-letter cross-language reach `hit@1`: `10.00% -> 18.25%` (`+8.25pp`, `p = 2.1e-9`).
+  - Adjacent-swap typos `hit@1`: EN `65.10% -> 72.50%` (`+7.40pp`), CS `51.90% -> 60.10%` (`+8.20pp`).
+  - SymSpell extension typos `hit@1`: EN `40.80% -> 53.50%` (`+12.70pp`, `p = 4.6e-28`), CS `25.90% -> 39.80%` (`+13.90pp`, `p = 2.3e-38`).
+  - Two-word missing-space splits `hit@1`: EN `95.0% -> 94.8%` (`p = 0.50`, single-word guard `+1.00pp`), CS `87.1% -> 86.9%` (`p = 0.50`, single-word guard `+2.00pp`).
+- **Prediction Game (`tools/eval-game.mjs`)**: **`8/15 -> 10/15`** (`39.64% -> 43.24%` KSS). `#1 amazing` rises from rank 5 to rank 1, `#2 are` from rank 3 to rank 2, `#9 zaplavat` moves from `MISS` to **HIT at rank 4**, and `#10 kuře` moves from `MISS` to **HIT at rank 5** (`kávu | kafe | koláč | klobouk | kuře | koktejl`).
+- **Latency (`475,000` words + wide bigrams + trigrams + `lm-en.bin` + `lm-cs.bin`)**:
+  - **Chromium `bench.html`**: cold load `97 ms` (vs `321 ms` trigrams); cached-context keystrokes `0.59 ms` (`prefix 0`), `0.12 ms` (`1`), `0.31 ms` (`2`), `0.23 ms` (`3`), `0.30 ms` (`5`); rolling 1-word commit `3.27 ms` mean (`3.83 ms` worst-10 batch, `~2.68 ms` neural step); in-word keystroke `0.19 ms` mean (`0.31 ms` worst-10 batch).
+  - **Node `tools/bench-predict.mjs`**: `0.41 ms` mean across 2324 cached-context keystrokes (vs `0.39 ms` n-gram-only); `3.33 ms` mean 1-word commit step; `0.21 ms` mean (`0.31 ms` p95) in-word keystroke.
+
 ## Sources
 
 - CzeGPT-2: https://huggingface.co/MU-NLPC/CzeGPT-2

@@ -9,6 +9,7 @@
 // tables unconditionally, which the data-saving toggle exists to avoid.
 
 import { Predictor } from './prediction.js';
+import { loadMiniLM } from './mini-lm.js';
 import { WORDS as WEN } from './words-en.js';
 import { WORDS as WCS } from './words-cs.js';
 import { BIGRAMS as BEN } from './bigrams-en.js';
@@ -99,13 +100,88 @@ function table(title, rows) {
     // 16 ms is one frame at 60 Hz: a strip that costs that much can drop
     // one. 4 ms leaves the frame to the drawing.
     const cls = r.max > 16 ? 'slow' : r.max < 4 ? 'fast' : '';
-    return `<tr class="${cls}"><td>${r.len === 0 ? 'next word' : `${r.len} letter${r.len > 1 ? 's' : ''}`}</td>`
+    const label = r.label ?? (r.len === 0 ? 'next word' : `${r.len} letter${r.len > 1 ? 's' : ''}`);
+    return `<tr class="${cls}"><td>${label}</td>`
       + `<td class="n">${ms(r.mean)}</td>`
       + `<td class="n">${ms(r.max)}</td><td class="n">${r.n}</td></tr>`;
   }).join('');
   return `<section><h2>${title}</h2><table>
     <tr><th>prefix</th><th>mean ms</th><th>worst 10</th><th>n</th></tr>
     ${body}</table></section>`;
+}
+
+// Measure rolling 24-word English and Czech commits (1-token incremental
+// KV/conv advance + vocab logits + next-word strip) alongside in-word
+// keystrokes that reuse the cached neural context.
+function benchCommits(predictor, lists) {
+  const commits = [];
+  for (const list of lists) {
+    const words = sampleFrom([list]);
+    for (let s = 0; s + 20 <= words.length; s += 20) {
+      const sent = words.slice(s, s + 20);
+      const acc = [];
+      for (const w of sent) {
+        acc.push(w);
+        commits.push({
+          prev: w,
+          prev2: acc.length >= 2 ? acc[acc.length - 2] : '',
+          recent: acc.slice(-8),
+          textBefore: acc.join(' '),
+          nextWord: w,
+        });
+      }
+    }
+  }
+  const commitBatches = [];
+  let commitTotal = 0;
+  for (let i = 0; i < commits.length; i += BATCH) {
+    const slice = commits.slice(i, i + BATCH);
+    const t = performance.now();
+    for (const c of slice) predictor.predict('', 6, c);
+    const dt = performance.now() - t;
+    commitTotal += dt;
+    commitBatches.push(dt / slice.length);
+  }
+  commitBatches.sort((a, b) => a - b);
+
+  const keyBatches = [];
+  let keyTotal = 0;
+  let keyCount = 0;
+  for (let i = 0; i < commits.length; i += 4) {
+    const group = commits.slice(i, i + 4);
+    for (const c of group) {
+      if (c.nextWord.length < 1) continue;
+      predictor.prefetchContext(c);
+      const maxK = Math.min(3, c.nextWord.length);
+      const t = performance.now();
+      for (let rep = 0; rep < 3; rep++) {
+        for (let k = 1; k <= maxK; k++) {
+          predictor.predict(c.nextWord.slice(0, k), 6, c);
+        }
+      }
+      const dt = performance.now() - t;
+      const calls = 3 * maxK;
+      keyTotal += dt;
+      keyCount += calls;
+      keyBatches.push(dt / calls);
+    }
+  }
+  keyBatches.sort((a, b) => a - b);
+
+  return [
+    {
+      label: 'word commit',
+      n: commits.length,
+      mean: commitTotal / Math.max(1, commits.length),
+      max: commitBatches[commitBatches.length - 1] ?? 0,
+    },
+    {
+      label: 'in-word key',
+      n: keyCount,
+      mean: keyTotal / Math.max(1, keyCount),
+      max: keyBatches[keyBatches.length - 1] ?? 0,
+    },
+  ];
 }
 
 let text = ''; // the copyable report, built as the run goes
@@ -200,6 +276,31 @@ async function run() {
     `with trigrams, load ${ms(triMs)} ms\n`
     + triRows.map((r) => `  prefix ${r.len}: mean ${ms(r.mean)} worst10 ${ms(r.max)}\n`).join(''));
 
+  await frame();
+  t = performance.now();
+  const [lmEn, lmCs] = await step('fetching the neural models, 8.9 MB', Promise.all([
+    loadMiniLM(`./lm-en.bin?v=${BUILD}&bench=${stamp}`, { lang: 'en' }),
+    loadMiniLM(`./lm-cs.bin?v=${BUILD}&bench=${stamp}`, { lang: 'cs' }),
+  ]));
+  mark('attaching the neural models');
+  await frame();
+  predictor.setNeuralModel('en', lmEn);
+  predictor.setNeuralModel('cs', lmCs);
+  const lmMs = performance.now() - t;
+
+  mark('measuring with neural LM');
+  await frame();
+  const lmRows = bench(predictor, sampleFrom([WEN, WCS, xen.WORDS_EXT, xcs.WORDS_EXT]), ctx);
+  add(table('With neural LM (cached context)', lmRows),
+    `with neural LM, load ${ms(lmMs)} ms\n`
+    + lmRows.map((r) => `  prefix ${r.len}: mean ${ms(r.mean)} worst10 ${ms(r.max)}\n`).join(''));
+
+  mark('measuring neural word commits');
+  await frame();
+  const commitRows = benchCommits(predictor, [WEN, WCS]);
+  add(table('Neural word commits vs in-word keys', commitRows),
+    commitRows.map((r) => `  ${r.label}: mean ${ms(r.mean)} worst10 ${ms(r.max)}\n`).join(''));
+
   // Device facts, so a pasted result says which phone produced it.
   // deviceMemory and memory are Chrome-only; Safari reports neither.
   const dev = [
@@ -208,6 +309,7 @@ async function run() {
     ['ext fetch + parse', `${ms(fetchMs)} ms`],
     ['ext addWords', `${ms(addMs)} ms`],
     ['trigram load', `${ms(triMs)} ms`],
+    ['neural LM load', `${ms(lmMs)} ms`],
     ['clock step', quantum ? `${quantum.toFixed(3)} ms` : 'below measurement'],
     ['screen', `${screen.width}x${screen.height} @${devicePixelRatio}`],
     ['cores', navigator.hardwareConcurrency ?? 'unknown'],

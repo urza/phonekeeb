@@ -333,15 +333,62 @@ check('two-word split chip learns single words and "the -> cat" bigram without s
     && !Object.keys(splitStore.bi || {}).some((k) => k.includes(' ')),
   JSON.stringify({ uni: splitStore.uni, bi: splitStore.bi }));
 
-// --- Bug 11: trigram load failure surfaces in #hud -------------------
+// --- Stage 4: lazy neural LM toggle, Czech semantic rescue, and lm:... HUD error ---
+let lmLoaded = true;
+try {
+  await page.waitForSelector('body[data-neural-lm="1"]', { timeout: 15000 });
+} catch {
+  lmLoaded = false;
+}
+check('neural LM models loaded lazily', lmLoaded);
+
+const csNeural = await page.evaluate(async () => {
+  const [{ Predictor }, { loadMiniLM }, { WORDS }, { WORDS_EXT }, { BIGRAMS }] = await Promise.all([
+    import('./prediction.js'),
+    import('./mini-lm.js'),
+    import('./words-cs.js'),
+    import('./words-ext-cs.js'),
+    import('./bigrams-cs.js'),
+  ]);
+  const p = new Predictor([{ id: 'cs', words: WORDS, bigrams: BIGRAMS }]);
+  p.addWords('cs', WORDS_EXT);
+  const ctx = {
+    prev: 'a',
+    prev2: 'vykoupat',
+    recent: ['paja', 'se', 'šla', 'vykoupat', 'a'],
+    textBefore: 'paja se šla vykoupat a ',
+  };
+  const before = p.predict('zapla', 6, ctx);
+  const v = document.getElementById('hud')?.textContent.match(/\bb(\d+)\b/)?.[1] ?? '';
+  const lm = await loadMiniLM(v ? `./lm-cs.bin?v=${v}` : './lm-cs.bin', { lang: 'cs' });
+  p.setNeuralModel('cs', lm);
+  const after = p.predict('zapla', 6, ctx);
+  return { before, after };
+});
+check('neural LM rescues Czech semantic case zaplavat into top 6',
+  !csNeural.before.includes('zaplavat') && csNeural.after.includes('zaplavat'),
+  JSON.stringify(csNeural));
+
+await page.uncheck('#neuralLm');
+const lmAttrOff = await page.evaluate(() => document.body.dataset.neuralLm ?? null);
+check('unchecking #neuralLm clears data-neural-lm', lmAttrOff === null, String(lmAttrOff));
+await page.check('#neuralLm');
+await page.waitForSelector('body[data-neural-lm="1"]', { timeout: 15000 });
+check('re-checking #neuralLm reloads neural models cleanly', true);
+
+// --- Bug 11 & Stage 4: trigram and neural load failures surface in #hud ---
 const failCtx = await browser.newContext({ viewport: { width: 420, height: 800 } });
 const failPage = await failCtx.newPage();
 await failPage.route('**/trigrams-en.js*', (route) => route.abort('failed'));
+await failPage.route('**/lm-en.bin*', (route) => route.abort('failed'));
 await failPage.goto(URL);
 await failPage.waitForSelector('body[data-trigrams="failed"]', { timeout: 10000 });
+await failPage.waitForSelector('body[data-neural-lm="failed"]', { timeout: 10000 });
 const failHud = await failPage.locator('#hud').textContent();
 check('trigram load failure surfaces tri:... in #hud',
   failHud.includes('tri:'), failHud);
+check('neural LM load failure surfaces lm:... in #hud',
+  failHud.includes('lm:'), failHud);
 await failCtx.close();
 
 await page.screenshot({ path: process.env.SHOT ?? '/tmp/prediction-flow.png' });

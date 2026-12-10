@@ -25,6 +25,7 @@ const learnTypingEl = document.getElementById('learnTyping');
 const forgetTypingEl = document.getElementById('forgetTyping');
 const forceReloadEl = document.getElementById('forceReload');
 const trigramsEl = document.getElementById('trigrams');
+const neuralLmEl = document.getElementById('neuralLm');
 const settingsEl = document.getElementById('settings');
 const settingsToggle = document.getElementById('settingsToggle');
 
@@ -528,7 +529,7 @@ function renderSuggestions() {
   // Start of a message or line: the personal model's SENT_START
   // bigrams predict first words there.
   const start = /(?:^|\n)\s*$/.test(before);
-  const words = predictor.predict(currentWord, 6, { prev, prev2, recent, start });
+  const words = predictor.predict(currentWord, 6, { prev, prev2, recent, start, textBefore: before });
   // DOM building, not innerHTML: the verbatim chip echoes typed text,
   // and the future personal dictionary echoes learned text.
   suggestionsEl.replaceChildren(...words.map((w) => {
@@ -900,7 +901,8 @@ function draw() {
 function renderHud() {
   const hud = `state:${currentSnapshot.state}  sector:${currentSnapshot.sector ?? '-'}  dir:${currentSnapshot.direction ?? '-'}  lines:${currentSnapshot.crossings ?? 0}  b${BUILD}`
     + (extError ? `  ext:${extError}` : '')
-    + (triError ? `  tri:${triError}` : '');
+    + (triError ? `  tri:${triError}` : '')
+    + (lmError ? `  lm:${lmError}` : '');
   if (hudEl.textContent !== hud) hudEl.textContent = hud;
 }
 
@@ -966,6 +968,10 @@ canvas.addEventListener('pointerdown', (e) => {
     const angle = (Math.atan2(y - center.y, x - center.x) * 180) / Math.PI;
     const savedPending = pendingLearn ? { ...pendingLearn } : null;
     glide = { sector: angleToSector(angle), x0: x, y0: y, active: false, deleted: '', caret0: caret, savedPending };
+  } else if (result.state === 'center' && !currentWord && typedText) {
+    const before = typedText.slice(0, caret);
+    const recent = before.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8) ?? [];
+    predictor.prefetchContext({ recent, textBefore: before });
   }
   handleResult(result, { x, y });
 });
@@ -1049,6 +1055,8 @@ layoutModeEl.addEventListener('change', () => {
 // keyboard running on 6000 words instead of 200000 must say so.
 let extError = '';
 let triError = '';
+let lmError = '';
+let extReady = null;
 
 async function loadExtWords() {
   if (document.body.dataset.extWords === '1') return;
@@ -1130,6 +1138,60 @@ trigramsEl.addEventListener('change', () => {
     renderSuggestions();
   }
 });
+
+// Compact quantized StripedLM weights (~3.5 MiB en + ~5.0 MiB cs), lazy
+// behind a mobile-data-saving toggle like the trigrams and runtime-cached
+// by sw.js once fetched. Awaits extReady before attaching so temporary
+// core-only <unk> state is never cached.
+const NEURAL_KEY = 'phonekeeb.neuralLm';
+let neuralEnabled = true;
+try { neuralEnabled = localStorage.getItem(NEURAL_KEY) !== '0'; } catch {}
+let lmGen = 0;
+
+async function loadNeuralModels() {
+  if (!neuralEnabled || document.body.dataset.neuralLm === '1') return;
+  const myGen = ++lmGen;
+  lmError = '';
+  try {
+    const { loadMiniLM } = await import('./mini-lm.js');
+    const [enLm, csLm] = await Promise.all([
+      loadMiniLM(`./lm-en.bin?v=${BUILD}`, { lang: 'en' }),
+      loadMiniLM(`./lm-cs.bin?v=${BUILD}`, { lang: 'cs' }),
+    ]);
+    if (extReady) await extReady;
+    if (!neuralEnabled || myGen !== lmGen) return;
+    predictor.setNeuralModel('en', enLm);
+    predictor.setNeuralModel('cs', csLm);
+  } catch (e) {
+    if (!neuralEnabled || myGen !== lmGen) return;
+    predictor.clearNeuralModels();
+    document.body.dataset.neuralLm = 'failed';
+    lmError = e?.message ? String(e.message).slice(0, 40) : 'failed';
+    renderHud();
+    return; // offline or blocked: n-grams keep working
+  }
+  document.body.dataset.neuralLm = '1';
+  renderHud();
+  renderSuggestionsIfIdle();
+}
+
+if (neuralLmEl) {
+  neuralLmEl.checked = neuralEnabled;
+  neuralLmEl.addEventListener('change', () => {
+    neuralEnabled = neuralLmEl.checked;
+    try { localStorage.setItem(NEURAL_KEY, neuralEnabled ? '1' : '0'); } catch {}
+    if (neuralEnabled) {
+      loadNeuralModels();
+    } else {
+      ++lmGen;
+      predictor.clearNeuralModels();
+      lmError = '';
+      delete document.body.dataset.neuralLm;
+      renderHud();
+      renderSuggestions();
+    }
+  });
+}
 
 // Personal-learning controls. The toggle stops future learning but
 // keeps what is learned; the button forgets everything, immediately
@@ -1351,4 +1413,5 @@ forceReloadEl.addEventListener('click', async () => {
   location.reload();
 });
 loadTrigrams(); // after first paint: the big tables must not delay typing
-loadExtWords();
+extReady = loadExtWords();
+loadNeuralModels();

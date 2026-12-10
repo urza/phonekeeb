@@ -10,15 +10,16 @@
 //   revalidates GitHub Pages' 10-minute HTTP cache. An online launch
 //   therefore gets the newest index (and with it the newest ?v= set)
 //   right away; the cached copy is served only when the network fails.
-const BUILD = 46;
+const BUILD = 47;
 const CACHE = `phonekeeb-b${BUILD}`;
 
 // Everything a launch needs, pinned to this build, including the
 // extension word lists (words-ext-*.js) so offline sessions keep full
 // 475k-word coverage and dictionary.html's typo check works offline.
-// The trigram tables stay absent: they are ~8.7 MB and lazy-loaded
-// behind the "Trigram data" toggle, so precaching them would defeat the
-// toggle's data saving. They are runtime-cached in the fetch handler.
+// The trigram tables (~8.7 MB) and neural models (lm-*.bin, ~8.5 MiB)
+// stay absent: both are lazy-loaded behind mobile-data-saving toggles,
+// so precaching them would defeat those toggles. They are runtime-cached
+// in the fetch handler once actually fetched.
 const ASSETS = [
   './',
   './index.html',
@@ -46,6 +47,7 @@ const ASSETS = [
   `./layouts.js?v=${BUILD}`,
   `./themes.js?v=${BUILD}`,
   `./prediction.js?v=${BUILD}`,
+  `./mini-lm.js?v=${BUILD}`,
   `./words-en.js?v=${BUILD}`,
   `./words-cs.js?v=${BUILD}`,
   `./words-ext-en.js?v=${BUILD}`,

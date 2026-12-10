@@ -24,37 +24,40 @@ makes all of it readable and editable, including a review queue for
 learned typos.
 
 Measured on held-out subtitles (400 MiB corpus prefix), strip of 6,
-core-vocabulary pairs (hit@1 / hit@3), re-run 2026-11-30 after the
-Stage 3 predictor and typo-repair ablations (dual exact+folded n-gram
-heads, unseen-mass bigram gamma normalization, wide pruned bigrams with
-`q_min` upper bounds, sticky HMM language posterior with prefix-scaled
-floors, adjacent swaps, SymSpell extension typo index, and two-word
-missing-space splits):
+core-vocabulary pairs (hit@1 / hit@3), re-run 2026-12-10 after shipping
+Stage 4 compact word-level `StripedLM` neural models (`mini-lm.js`,
+`lm-en.bin` `3.48 MiB` gz, `lm-cs.bin` `4.98 MiB` gz, mixed linearly as
+`0.55 * P_neural + 0.45 * P_ngram` on top of the Stage 3 predictor):
 
-| Mode | EN | CS |
+| Mode | EN (Stage 4 / Stage 3 n-gram) | CS (Stage 4 / Stage 3 n-gram) |
 |---|---|---|
-| next-word | 21.2 / 37.0 | 20.2 / 33.8 |
-| 2-letter prefix | 66.2 / 79.7 | 61.6 / 77.3 |
-| corrupted prefix | 40.1 / 56.3 | 35.1 / 50.4 |
+| next-word | **25.0 / 41.5** (21.2 / 37.0) | **25.1 / 39.1** (20.2 / 33.8) |
+| 2-letter prefix | **74.8 / 90.5** (66.2 / 79.7) | **70.7 / 87.6** (61.6 / 77.3) |
+| corrupted prefix | **42.8 / 59.6** (40.1 / 56.3) | **37.6 / 55.0** (35.1 / 50.4) |
 
 Held-out token coverage on the 400 MiB slice stands at **97.64% EN and
 94.86% CS** (`OOV 2.36%` EN and `OOV 5.14%` CS). All-token Keystroke
-Savings (`KSS@6`) now reaches **52.02% EN and 42.05% CS** (`+1.07pp` EN
-and `+1.44pp` CS over Stage 2, 95% bootstrap CIs `[+0.85pp, +1.30pp]`
-and `[+1.18pp, +1.72pp]`), while per-keystroke latency stays at
-**0.33 ms mean / 3.26 ms max** across 475,000 combined words.
+Savings (`KSS@6`) reaches **57.28% EN and 49.07% CS** (`+5.25pp` EN and
+`+7.03pp` CS over Stage 3, 95% bootstrap CIs `[+4.87pp, +5.69pp]` and
+`[+6.52pp, +7.56pp]`, McNemar `p = 2.7e-64` and `1.0e-73`). Incremental
+KV and causal-conv caching keeps in-word keystrokes at **0.19 ms mean**
+in Chromium (`0.21 ms` in Node) and 1-word commits at **3.27 ms mean**
+in Chromium (`~2.68 ms` neural step, prefetched on `pointerdown`).
 
-Prediction game: 8 of 15 (`amazing` rises from rank 6 to rank 5). Case
-7, "I w" to "would", sits at rank 4; case 16, "listening to playl" to
-"playlists", sits at rank 4. The LLM that played it live scored 8 of
-the first 11.
+Prediction game: **10 of 15** (up from 8 of 15 in Stage 3; KSS `39.6% -> 43.2%`).
+`amazing` rises from rank 5 to rank 1, `are` from rank 3 to rank 2, and
+both Czech semantic cases are now solved locally: case 9 (`zaplavat`
+after "paja se šla vykoupat a zapla") hits at rank 4, and case 10
+(`kuře` after "mam hlad dam si k") hits at rank 5. The LLM that played
+it live scored 8 of the first 11; the local engine now also scores 8 of
+those first 11.
 
 ## The five layers, and which ones we have
 
 SwiftKey's patents describe a four-stage pipeline
 (`swiftkey_research/swiftkey-on-device-engine-deep-dive.md`). Adding the
-neural re-ranker gives five layers. Our engine is a subset of it, and the
-gaps are the map.
+neural re-ranker gives five layers. Our engine now ships all five layers,
+and the remaining gaps inside each layer are the map.
 
 | Layer | What it does | Our state |
 |---|---|---|
@@ -62,7 +65,7 @@ gaps are the map.
 | 2. Candidate generation | Prefix trie plus edits, plus word-boundary nodes | Prefix scan + 1 edit + SymSpell 60k ext typo index + 2-word missing-space split repair (continuous multi-word stream open) |
 | 3. Context LM | n-gram over committed words | Dual exact+folded heads, wide pruned bigrams (`15k/25k` heads, `30k/50k` targets, cap 48), unseen-mass gamma + `q_min` upper bounds |
 | 4. Personal layer | Counts from the user's own typing, with decay | Learning, decay, editing and a typo queue all shipped. Seeding and tuning open |
-| 5. Neural re-ranker | Small model reorders the n-gram candidates | Measured, not built |
+| 5. Neural LM mix | Compact word-level neural LM interpolated with n-grams | **Shipped (`mini-lm.js`)**: per-language 6-layer `StripedLM` (`3.48 MiB` EN, `4.98 MiB` CS INT8) mixed as `0.55 * P_neural + 0.45 * P_ngram` with calibrated `<unk>` tail backoff |
 
 ## What we explored, and what each returned
 
@@ -141,20 +144,20 @@ crossing-count slips and sector misses, and `gesture-decoder.js` already
 computes the continuous quantities that predict them. Full analysis and
 staged plan: `gesture-input-model.md`.
 
-**5. Add a small neural re-ranker.** The mini model, trained on a joint
-English and Czech vocabulary, sitting over the n-gram candidate set. Both
-SwiftKey's design and our own measurement point the same way. The n-gram
-stays the generator and the fallback.
-
-Measured against the biggest model we can reach, and it failed
-(`served-model-research.md`, 2026-08-29). A 27B scored our own six chips
-with exact probabilities and reordered them, and its order is worse than
-ours on every task in both languages: English prefix-2 goes 63.5 to 21.9
-hit@1. A blend sweep from our order to the model's found no weight that
-beats using our order alone. The candidate set was ours and the interface
-loss was zero, so this is a result about re-ranking itself, not about
-access. A small model trained on our own register might still work where
-a general 27B does not, but this direction now starts from a negative.
+**5. Add a small neural LM mix. Shipped 2026-12-10.** Pure post-hoc
+re-ranking of the n-gram strip's top 6 failed when tested with a general
+27B model (`served-model-research.md`, 2026-08-29: English prefix-2 fell
+from 63.5 to 21.9 hit@1). Training two register-matched word-level
+`StripedLM` models (`20479` EN and `32767` CS words, 6 blocks, dim 128,
+`RoPE` `GQA 4/2`, causal `conv1d k=4`, SwiGLU, punctuated 48-token
+context, foldable `32k` char 3-to-5-gram `MorphBag`, and calibrated
+`<unk>` tail backoff) and mixing over the full candidate pool in
+probability space (`0.55 * P_neural + 0.45 * P_ngram` in `mini-lm.js` +
+`prediction.js`, lazy behind the `"Neural LM"` toggle) added `+5.25pp` EN
+and `+7.03pp` CS `KSS@6` (`57.28%` EN, `49.07%` CS) and lifted the
+Prediction Game from `8/15` to `10/15`, solving both `#9 zaplavat` and
+`#10 kuře` in `~2.7 ms` per committed word and `0.19 ms` per in-word key.
+Full ablations: `czech-lm-research.md`, "Stage 4".
 
 **6. Two-word chips.** Never built, and step 4 of the original build
 order. A gesture letter costs more than a tap letter, so a chip that
@@ -283,14 +286,17 @@ general prior art.
 ## What to stop revisiting
 
 A pretrained Czech LM as the engine. A browser LLM. Per-language
-switching. Chasing game cases 9 and 10 with table tuning: both need
-meaning, and only a 1.5B model reached them.
+switching. Post-hoc re-ranking of top-6 n-gram strips with a general
+web-trained LLM.
 
-## The one honest ceiling
+## The remaining honest boundary
 
-Counting models rank words by how often they followed. They cannot know
-that "vykoupat a" wants another infinitive. No amount of table tuning
-reaches that, so directions 1, 3 and 7 all stop below it. Direction 8 is
-the only route past it, and the price is that the knowledge costs
-seconds per strip today. On iOS the route is the system-hosted model at
-phrase level, not a bundled GPT-2, and not the per-keystroke strip.
+With `StripedLM` shipped in `mini-lm.js`, everyday semantic sentence
+context inside the dialogue register (including game cases 9 `zaplavat`
+and 10 `kuře`) is now handled locally at sub-millisecond keystroke cost.
+The remaining misses on the game (`#12 zebřičko`, `#13 predikčního`,
+`#14 algoritmu`, plus zero-prefix open choices `#4 future is -> now` and
+`#6 I -> love`) name the real boundary: user-specific nicknames
+(Direction 3), technical Czech inflections rare or absent in subtitle
+dialogue (Direction 7), and open-world knowledge beyond a 5 MB model
+(Direction 8 at phrase level, never on the per-keystroke critical path).

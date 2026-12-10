@@ -289,7 +289,7 @@ weight to the glide targets the language model expects next.
   probability sums for `predictWithScores()`, keeping keystroke latency
   at `0.33 ms` mean (`3.26 ms` max) across 475k words. The ~8.6 MB raw
   (`2.55 MiB` gzipped) lazy-loads after first paint (body marker
-  `data-ext-words`) in chunks of 4000 words per frame.
+  `data-ext-words`) in time-budgeted 4000-word slices (~6 ms per slice).
 - Diacritics, apostrophe, and `-li` clitic restoration: matching runs on
   stripped keys (`stripDiacritics(word).toLowerCase().replace(/['’-]/g, '')`),
   so "rek" suggests "řekl", "tata" offers "táta", "its" offers "it's",
@@ -354,13 +354,58 @@ weight to the glide targets the language model expects next.
   previously overwrote. Surface-marked `prev` words use exact lookup;
   plain-ASCII `prev` words blend matching folded heads weighted by
   `P_uni(h)^0.4 * P_bi(h | prev2)^0.6`.
+- Compact neural language models (`mini-lm.js`, `lm-en.bin`, `lm-cs.bin`,
+  2026-12-10): `tools/train-mini-lm.py` trains per-language word-level
+  causal `StripedLM` models over the non-holdout 400 MiB OpenSubtitles
+  split (`idx % 100 != 0`, zero train/eval leakage). Each model uses 6
+  blocks, hidden dimension 128, 4 query heads and 2 key-value heads
+  (`GQA` with shift-invariant `RoPE`, `theta = 10000`), SwiGLU FFN
+  dimension 384, 4-tap segment-masked causal depthwise `conv1d`,
+  `RMSNorm`, a 48-token context window keeping `<bos>`, `<num>`, and
+  clause punctuation (`. , ? !`), log-unigram output bias
+  initialization, 15% comma-drop augmentation, and a 32768-bucket FNV-1a
+  character 3-to-5-gram morphological table (`build_morph_buffers`)
+  folded into the tied token embedding matrix at export for zero extra
+  runtime bytes and zero extra runtime FLOPs. `<unk>` (`ID = 0`) is
+  trained as a calibrated target class while non-word context specials
+  sit outside `V_out`; out-of-neural-vocabulary extension words receive
+  `P(<unk> | ctx) * P_uni(w) / P_uni_tail * 1.0`. The shipped gzipped
+  per-row `INT8` `MLM1` binaries cover the top `20479` English words
+  (`lm-en.bin`, `3.83M` runtime parameters, `3.48 MiB` compressed,
+  validation perplexity `104.8`) and top `32767` Czech words
+  (`lm-cs.bin`, `5.41M` runtime parameters, `4.98 MiB` compressed,
+  validation perplexity `173.4`), binding directly to `Predictor`'s
+  rank-ordered lexicons via FNV-1a checksum (`vocabFnv`) without
+  duplicating string tables. `mini-lm.js` is a zero-dependency, DOM-free
+  ES module (`MiniLM` and `loadMiniLM` via `DecompressionStream('gzip')`,
+  supporting both `8`-bit per-row INT8 and `4`-bit group-32 weights).
+  `Predictor` mixes probabilities linearly as
+  `0.55 * P_neural(w | ctx) + 0.45 * P_ngram(w | ctx)` (`NEURAL_ALPHA = 0.55`).
+  Position-indexed `uHistory`, `kCache`, and `vCache` buffers advance
+  one committed word in `~2.7 ms` (`3.27 ms` total with next-word strip
+  ranking in Chromium, prefetched on center `pointerdown` before the
+  first letter stroke), while `(hLast, lse, probs, hotExtIds)` stay
+  cached across all keystrokes inside the active word (`0.19 ms` mean
+  per in-word keystroke in Chromium, `0.21 ms` in Node). When a
+  sentence settles into one language (`prior < 0.06` on the other),
+  `Predictor` skips the suppressed language's neural forward pass and
+  matches probability scale against unigram `P_uni`. The models load
+  lazily after first paint behind the `"Neural LM"` Settings toggle
+  (`phonekeeb.neuralLm`, default on; body marker `data-neural-lm` flips
+  to `"1"` or `"failed"`, and load errors appear as `lm:...` in `#hud`),
+  waiting for `loadExtWords()` before attaching so partial core-only
+  `<unk>` state is never cached.
 - Measured on held-out subtitles (`tools/eval-prediction.mjs`, 400 MiB
-  corpus prefix, mixed model, trigram and extension tables on, 2026-11-30):
-  core-pair hit@3 is next-word 37.0% EN / 33.8% CS, two-letter prefix
-  79.7% EN / 77.3% CS, corrupted prefix 56.3% EN / 50.4% CS; all-token
-  Keystroke Savings (`KSS@6`) is 52.0% EN / 42.1% CS (`+1.07pp` EN and
-  `+1.44pp` CS over Stage 2, `97.64%` EN and `94.86%` CS held-out token
-  coverage).
+  corpus prefix, mixed model, trigram, extension, and neural models on,
+  2026-12-10): core-pair hit@3 is next-word 41.5% EN / 39.1% CS,
+  two-letter prefix 90.5% EN / 87.6% CS, corrupted prefix 59.6% EN /
+  55.0% CS; all-token Keystroke Savings (`KSS@6`) reaches 57.3% EN /
+  49.1% CS (`+5.25pp` EN and `+7.03pp` CS over the Stage 3 n-gram-only
+  baseline of 52.0% EN / 42.1% CS, `97.64%` EN and `94.86%` CS held-out
+  token coverage), and the 16-case Prediction Game rises from `8/16` to
+  `10/16` (solving both `#9 zaplavat` and `#10 kuře`). With `"Neural LM"`
+  switched off, the engine falls back to the exact Stage 3 n-gram
+  scores (`52.0%` EN / `42.1%` CS `KSS@6`).
 - The prediction prefix is the run of letters, in-word apostrophes, and
   internal word hyphens (`je-li`) just before the caret, derived from
   the text on every change. So punctuation ends the word, an apostrophe
@@ -886,10 +931,12 @@ and symbol pad. They share a shape, and the rules below hold for both.
     precached in `ASSETS` so offline sessions keep full 475000-word
     coverage; `bench.html` appends a per-run `bench` query to bypass
     both the service worker precache and the HTTP cache when timing cold
-    fetches. The trigram tables are not precached (they are lazy behind
-    the "Trigram data" toggle, which exists to save mobile data); they
-    are cached at runtime once actually fetched. Offline with the
-    toggle on but the tables never yet fetched falls back to bigrams.
+    fetches. The pure-JS `mini-lm.js` runtime is precached in `ASSETS`,
+    while the trigram tables and the neural weight binaries (`lm-en.bin`,
+    `lm-cs.bin`) are not precached (both sit behind mobile-data-saving
+    toggles); they are cached at runtime once actually fetched. Offline
+    with a toggle on before its data was ever fetched falls back to
+    bigrams or n-grams.
 - "Force update" button in settings: deletes all worker caches,
   unregisters the worker, refetches the page past the HTTP cache
   (`fetch(location.href, {cache: 'reload'})`), and reloads. The
@@ -908,6 +955,8 @@ equivalent is UserDefaults. Key, values, default:
 - `phonekeeb.learn`: `1`/`0`, default on (learn from typing).
 - `phonekeeb.trigrams`: `1`/`0`, default on (download and use the
   trigram tables).
+- `phonekeeb.neuralLm`: `1`/`0`, default on (download and use the
+  quantized neural language models).
 - `phonekeeb.emojiRecent`: the recently used emoji as a JSON array of
   strings, newest first, at most 16, absent until the first pick.
   Anything else in the slot is dropped rather than trusted: the list
@@ -932,8 +981,9 @@ storage failure (private browsing) never breaks the feature itself.
 
 - HUD line: state, sector, direction, crossing count, the loaded build
   number (`bN`, from the `?v=` asset pinning in `index.html`), and any
-  lazy-load error for extension words (`ext:...`) or trigram tables
-  (`tri:...`). A stale phone cache is visible as an old `bN`. It is
+  lazy-load error for extension words (`ext:...`), trigram tables
+  (`tri:...`), or neural language models (`lm:...`). A stale phone cache
+  is visible as an old `bN`. It is
   the `#hud` element between the header and the typed text, one fixed
   monospace line; it was canvas ink until 2026-08-31, when the typed
   text took that band.
@@ -1006,12 +1056,15 @@ Tuned constants, one place to read them all:
 | Missing-space split | prefix `4..18` chars when `topExact` is empty or `<= 2` items below `2e-5`; cuts `2..len-2`, score `0.004 * sqrt(P(w1\|ctx) * P(w2\|w1))`, unigram floor `2e-6` en / `8e-7` cs |
 | Typo strip slots | at most 2 while exact-prefix candidates exist; capped entries refill a short strip |
 | Extension vocabulary | 75000 en (3000 + 72000) / 400000 cs (3000 + 397000) combined forms; Harper v3.3.0 (en, Title cap 10k) and LibreOffice hunspell cs_CZ 25.2 (cs, Title cap 15k + 20x accent guard + CS_COLLOQ + -li clitics); core sum scaled to 1e9 |
-| Data file form | `export const X = JSON.parse(\`...\`)`, never a literal: Safari's parser overflows its stack on a 147000-entry array literal |
-| Strip latency | 475000 words with wide bigrams and trigrams (`tools/bench-predict.mjs`): 0.33 ms mean, 0.20 ms p50, 1.25 ms p95, 3.26 ms max, against a 16 ms frame |
+| Data file form | `export const X = JSON.parse(\`...\`)` for JS tables (never a literal: Safari's parser overflows its stack on a 147000-entry array literal); gzipped binary `MLM1` (`lm-en.bin`, `lm-cs.bin`) streamed via `DecompressionStream('gzip')` for neural weights |
+| Neural LM architecture | `StripedLM` (`mini-lm.js`): 6 layers, dim 128, 4 Q / 2 KV heads (`RoPE` `theta = 10000`), SwiGLU FFN 384, causal depthwise `conv1d k = 4`, `RMSNorm`, 48-token punctuated window (`<bos>`, `<num>`, `. , ? !`), 32768-bucket char 3-to-5-gram `MorphBag` folded into embeddings at export |
+| Neural LM weights | `lm-en.bin` (`20479` words, `3.83M` params, `3.48 MiB` gz INT8) + `lm-cs.bin` (`32767` words, `5.41M` params, `4.98 MiB` gz INT8); calibrated `<unk>` (`ID = 0`) scaled over ext tail (`NEURAL_UNK_SCALE = 1.0`) |
+| Neural LM blend | linear probability mix `0.55 * P_neural + 0.45 * P_ngram` (`NEURAL_ALPHA = 0.55`); active when `prior >= 0.06` or context cached, scale-matched to `P_uni` below `0.06` |
+| Strip latency | 475000 words + wide bigrams + trigrams + neural LMs: in-word cached-context keystroke `0.19 ms` mean (`0.31 ms` worst-10 batch) in Chromium `bench.html` (`0.21 ms` mean, `0.31 ms` p95 in Node); cached-context mix across prefixes `0..5` `0.41 ms` mean; 1-word commit step `3.27 ms` mean in Chromium (`3.33 ms` in Node), against a 16 ms frame |
 | Vocabulary membership | wordfreq^0.5 x OpenSubtitles^0.5 (diacritic-bearing lines for cs), add-one smoothed on the subtitle side |
 | Vocabulary counts | OpenSubtitles probability alone, add-one smoothed; the core sum is the denominator |
 | Candidate scan | core first-letter bucket + active n-gram ext successors + columnar 1/2/3/4-letter ext buckets (`EXT_BUCKET_CAP = 64` for lengths 1 to 3) + 4-letter SymSpell ext typo buckets |
-| Extension load chunk | 4000 words per frame |
+| Extension load chunk | 4000 words per slice (~6 ms time budget) |
 | Language posterior | sticky 2-state HMM, window 8 words, switch prob 0.05, cognate margin 1.2 (settled >= 0.58), log-odds clamp 2.5, prefix-length floors `[0.005, 0.005, 0.02, 0.05]` |
 | Personal blend | 0.3 x personal + 0.7 x static |
 | Personal enrollment | out-of-vocabulary words need 2 sightings |

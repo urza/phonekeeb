@@ -13,7 +13,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Predictor, matchKey } from '../prediction.js';
-import { WORDS, WORDS_EXT, BIGRAMS, TRIGRAMS, WORDS_DIR } from './load-words.mjs';
+import { WORDS, WORDS_EXT, BIGRAMS, TRIGRAMS, MINI_LM, attachNeuralModels, WORDS_DIR } from './load-words.mjs';
 import { CASES } from './game-cases.mjs';
 import {
   mcnemarTest, pairedBootstrapMeanCI, pairedBootstrapRatioCI,
@@ -37,6 +37,7 @@ const predictor = new Predictor([
 ]);
 predictor.addWords('en', XEN);
 predictor.addWords('cs', XCS);
+if (MINI_LM.en || MINI_LM.cs) attachNeuralModels(predictor);
 
 const vocab = new Set([...WEN, ...WCS, ...XEN, ...XCS].map(([w]) => w));
 const csVocab = new Set([...WCS, ...XCS].map(([w]) => w));

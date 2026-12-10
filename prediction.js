@@ -109,6 +109,9 @@ const SPLIT_MIN_P_EN = 2e-6; // minimum unigram P for English missing-space spli
 const SPLIT_MIN_P_CS = 8e-7; // lower floor for Czech inflections (1 lemma ~ 20 forms)
 const SPLIT_SKIP_SCORE = 2e-5; // skip split search when exact completions already clear this
 const SPLIT_PENALTY = 0.004; // channel penalty on sqrt(P(w1|ctx) * P(w2|w1)) for missing space
+const NEURAL_ALPHA = 0.55; // default probability-space linear weight on MiniLM P_neural(w|ctx)
+const NEURAL_UNK_SCALE = 1.0; // calibration multiplier on <unk> tail allocation across ext words
+const NEURAL_RANK_CAP = 65536; // uint16 ceiling of train-mini-lm.py; tail words past this always map to <unk>
 const OOV_P = 1e-7; // stand-in probability for a word a language lacks
 const PERSONAL_WEIGHT = 0.3; // λ: the personal model's share of the score.
 //   The user's own phrases must rank very high (request 2026-08-26);
@@ -954,10 +957,13 @@ export class Predictor {
     this.extTypoKeepFirst = options.extTypoKeepFirst ?? true;
     this.allowSplit = options.allowSplit ?? true;
     this.splitPenalty = options.splitPenalty ?? SPLIT_PENALTY;
+    this.neuralAlpha = options.neuralAlpha ?? NEURAL_ALPHA;
+    this.neuralUnkScale = options.neuralUnkScale ?? NEURAL_UNK_SCALE;
+    this.neuralMode = options.neuralMode ?? 'linear';
     this.langs = [];
     this.accentedCs = new Map(); // folded key -> max P among accented Czech words
     const coreByWord = new Map(); // one entry per core display word across languages
-    for (const { id, words, bigrams = {}, trigrams = null } of sources) {
+    for (const { id, words, bigrams = {}, trigrams = null, neural = null } of sources) {
       const splitMinP = id === 'cs' ? SPLIT_MIN_P_CS : SPLIT_MIN_P_EN;
       // The core list's count sum is the probability denominator for
       // both tiers: ext counts arrive rescaled to this scale.
@@ -965,12 +971,25 @@ export class Predictor {
       const uniByKey = new Map(); // best P per match key, language evidence
       const uniByWord = new Map(); // exact surface word -> P, for head disambiguation
       const splitByKey = new Map(); // match key -> [[word, p], ...] for 2-word split repair
+      const vocabByRank = [];
+      const probsByRank = [];
+      const rankByWord = new Map();
+      let nextRank = 0;
       for (const [word, count] of words) {
         const p = count / sum;
         const wordLow = word.toLowerCase();
         const stripped = stripDiacritics(word);
         const low = stripped.toLowerCase();
         const key = HAS_IN_WORD_PUNCT.test(low) ? low.replace(STRIP_IN_WORD_PUNCT, '') : low;
+        let rank = rankByWord.get(wordLow);
+        if (rank === undefined) {
+          rank = nextRank++;
+          if (rank < NEURAL_RANK_CAP) {
+            vocabByRank.push(wordLow);
+            probsByRank.push(p);
+            rankByWord.set(wordLow, rank);
+          }
+        }
         if (!uniByKey.has(key)) uniByKey.set(key, p); // frequency order: first is max
         uniByWord.set(wordLow, p);
         if (key.length >= 2 && key.length <= 16 && p >= splitMinP) {
@@ -983,8 +1002,9 @@ export class Predictor {
           if (p > prev) this.accentedCs.set(key, p);
         }
         let e = coreByWord.get(word);
-        if (!e) coreByWord.set(word, (e = { word, key, p: {} }));
+        if (!e) coreByWord.set(word, (e = { word, key, p: {}, rank: {} }));
         e.p[id] = p;
+        e.rank[id] = rank;
       }
       // Index bigram heads by exact lowercase surface string (headsExact)
       // plus a multi-entry folded map (headsFolded) so colliding heads such as
@@ -1006,6 +1026,10 @@ export class Predictor {
         uniByKey,
         uniByWord,
         splitByKey,
+        vocabByRank,
+        probsByRank,
+        rankByWord,
+        nextRank,
         headsExact,
         headsFolded,
         heads2Exact: new Map(),
@@ -1017,6 +1041,7 @@ export class Predictor {
         extKeys: [],
         extProbs: [],
         extIdxByWord: new Map(),
+        extRanks: [],
         extLastP: Infinity,
         extSorted: true,
         extFirst: new Map(),
@@ -1027,9 +1052,14 @@ export class Predictor {
         sumThree: new Map(),
         extFour: new Map(),
         sumFour: new Map(),
+        neural: null,
+        neuralAlpha: this.neuralAlpha,
+        neuralUnkScale: this.neuralUnkScale,
+        neuralUnkFactor: 0,
       };
       this.langs.push(lang);
       if (trigrams) this.setTrigrams(id, trigrams);
+      if (neural) this.setNeuralModel(id, neural);
     }
     this.coreByWord = coreByWord;
     this.coreEntries = [...coreByWord.values()];
@@ -1144,9 +1174,18 @@ export class Predictor {
       const stripped = stripDiacritics(word);
       const low = stripped.toLowerCase();
       const key = HAS_IN_WORD_PUNCT.test(low) ? low.replace(STRIP_IN_WORD_PUNCT, '') : low;
+      let rank = lang.rankByWord.get(wordLow);
+      if (rank === undefined) {
+        rank = lang.nextRank++;
+        if (rank < NEURAL_RANK_CAP) {
+          lang.vocabByRank.push(wordLow);
+          lang.probsByRank.push(p);
+          lang.rankByWord.set(wordLow, rank);
+        }
+      }
       if (!lang.uniByKey.has(key)) lang.uniByKey.set(key, p);
       if (lang.headsExact.has(wordLow)) lang.uniByWord.set(wordLow, p);
-      if (key.length >= 2 && p >= splitMinP) {
+      if (key.length >= 2 && key.length <= 16 && p >= splitMinP) {
         let sk = lang.splitByKey.get(key);
         if (!sk) lang.splitByKey.set(key, (sk = []));
         if (sk.length < 2) sk.push([word, wordLow, p]);
@@ -1159,14 +1198,20 @@ export class Predictor {
       // 1. Already a core word in any language: attach this language's P.
       const core = this.coreByWord.get(word);
       if (core) {
-        if (!(id in core.p)) core.p[id] = p;
+        if (!(id in core.p)) {
+          core.p[id] = p;
+          core.rank[id] = rank;
+        }
         continue;
       }
 
       // 2. Already in shared cross-language ext overflow.
       const shared = this.sharedExtByWord.get(word);
       if (shared) {
-        if (!(id in shared.p)) shared.p[id] = p;
+        if (!(id in shared.p)) {
+          shared.p[id] = p;
+          shared.rank[id] = rank;
+        }
         continue;
       }
 
@@ -1181,12 +1226,14 @@ export class Predictor {
         const oIdx = this.findLangExtIdx(other, word, key);
         if (oIdx >= 0) {
           const otherP = this.tombstoneLangExt(other, oIdx);
-          if (!promoted) promoted = { word, key, p: {}, ext: true };
+          if (!promoted) promoted = { word, key, p: {}, rank: {}, ext: true };
           promoted.p[other.id] = otherP;
+          promoted.rank[other.id] = other.extRanks[oIdx];
         }
       }
       if (promoted) {
         promoted.p[id] = p;
+        promoted.rank[id] = rank;
         this.sharedExtByWord.set(word, promoted);
         const c = key[0] ?? '';
         let b = this.sharedExtByFirst.get(c);
@@ -1206,6 +1253,7 @@ export class Predictor {
       lang.extKeys.push(key);
       lang.extProbs.push(p);
       lang.extIdxByWord.set(word, idx);
+      lang.extRanks.push(rank);
       if (key.length >= 1) {
         if (key.length === 1) pushBucket(lang.extFirst, lang.sumFirst, key[0], idx, p);
         else pushCappedBucket(lang.extFirst, lang.sumFirst, key[0], idx, p, lang.extSorted);
@@ -1238,6 +1286,50 @@ export class Predictor {
     // Words the personal model enrolled may now be known: rebuild its
     // candidate entries so the scan never holds a word twice.
     this.personalVersion = -1;
+    if (lang.neural) this._syncLangNeural(lang);
+  }
+
+  _syncLangNeural(lang) {
+    const nm = lang.neural;
+    if (!nm) {
+      lang.neuralUnkFactor = 0;
+      return;
+    }
+    nm.bindVocabulary(lang.vocabByRank, lang.probsByRank);
+    lang.neuralUnkFactor = lang.neuralUnkScale / Math.max(1e-5, nm.unkTailMass);
+  }
+
+  // Attach or replace a language's MiniLM neural model. Probabilities mix
+  // linearly (`alpha * P_neural + (1 - alpha) * P_ngram` by default) while
+  // out-of-neural-vocabulary extension words receive calibrated `<unk>` mass.
+  setNeuralModel(id, model, options = {}) {
+    const lang = this.langs.find((l) => l.id === id);
+    if (!lang) return;
+    lang.neural = model ?? null;
+    if (options.alpha !== undefined) lang.neuralAlpha = options.alpha;
+    if (options.unkScale !== undefined) lang.neuralUnkScale = options.unkScale;
+    if (options.mode !== undefined) this.neuralMode = options.mode;
+    this._syncLangNeural(lang);
+  }
+
+  clearNeuralModels() {
+    for (const lang of this.langs) {
+      lang.neural = null;
+      lang.neuralUnkFactor = 0;
+    }
+  }
+
+  // Advance incremental KV/conv state for the committed context ahead of time
+  // (for example on pointerdown while the user draws the first letter loop).
+  prefetchContext(context = {}) {
+    if (typeof context === 'string') context = { prev: context, recent: [context] };
+    const prior = this.langPosterior(context.recent ?? []);
+    for (let j = 0; j < this.langs.length; j++) {
+      const lang = this.langs[j];
+      if (lang.neural && (prior[lang.id] ?? 0) >= 0.06) {
+        lang.neural.predictProbs(context);
+      }
+    }
   }
 
   // Drop all trigram tables (the data-saving toggle): predictions
@@ -1376,7 +1468,13 @@ export class Predictor {
       const idx = this.findLangExtIdx(lang, word, key);
       if (idx >= 0) {
         return {
-          entry: { word, key, p: { [lang.id]: lang.extProbs[idx] }, ext: true },
+          entry: {
+            word,
+            key,
+            p: { [lang.id]: lang.extProbs[idx] },
+            rank: { [lang.id]: lang.extRanks[idx] },
+            ext: true,
+          },
           langId: lang.id,
           idx,
         };
@@ -1579,6 +1677,42 @@ export class Predictor {
     const pers = this.personal?.total ? this.personal : null;
     const personalCtx = { prevKey, prev2Key, atStart: start };
     const blocked = this.personal?.blocked.size ? this.personal.blocked : null;
+    const isFreshEmpty = !p && !prev && !recent.length
+      && (!context.textBefore || !/[\p{L}\d]/u.test(context.textBefore))
+      && !Array.isArray(context.neuralTokens);
+    const neuralProbs = isFreshEmpty
+      ? this.langs.map(() => null)
+      : this.langs.map((l) => (
+        l.neural && (prior[l.id] >= 0.06 || l.neural.isContextCached(context))
+          ? l.neural.predictProbs(context)
+          : null
+      ));
+    const hasNeural = neuralProbs.some(Boolean);
+    const logLinear = this.neuralMode === 'loglinear';
+
+    const mixWithNeural = (j, pNgram, uni, nRank, hasGram) => {
+      const lang = this.langs[j];
+      const nProbs = neuralProbs[j];
+      if (!nProbs) {
+        if (!hasNeural || !lang.neural) return pNgram;
+        const alpha = lang.neuralAlpha;
+        return logLinear
+          ? ((pNgram > 1e-12 ? pNgram : 1e-12) ** (1 - alpha)) * ((uni > 1e-12 ? uni : 1e-12) ** alpha)
+          : (1 - alpha) * pNgram + alpha * uni;
+      }
+      const nm = lang.neural;
+      const inNeural = nRank >= 0 && nRank < nm.nWords;
+      if (!inNeural && uni <= 0 && !hasGram) return 0;
+      const pNeural = inNeural
+        ? nProbs[nRank + 1]
+        : (nProbs[0] * lang.neuralUnkFactor * uni);
+      const alpha = lang.neuralAlpha;
+      if (logLinear) {
+        return ((pNgram > 1e-12 ? pNgram : 1e-12) ** (1 - alpha))
+          * ((pNeural > 1e-12 ? pNeural : 1e-12) ** alpha);
+      }
+      return (1 - alpha) * pNgram + alpha * pNeural;
+    };
 
     const punctPrefix = HAS_IN_WORD_PUNCT.test(prefix)
       ? stripDiacritics(prefix).toLowerCase().replace(/’/g, "'")
@@ -1632,17 +1766,25 @@ export class Predictor {
         }
         let base = 0;
         for (let j = 0; j < this.langs.length; j++) {
-          const lp = prior[this.langs[j].id];
-          const uni = e.p[this.langs[j].id] ?? 0;
+          const lang = this.langs[j];
+          const lp = prior[lang.id];
+          const uni = e.p[lang.id] ?? 0;
           const bi = succ[j];
           const tri = succ2[j];
           let biBackoff = (bi ? bi.gamma : (biKnown ? CTX_MISS : 1)) * uni;
           if (this.useQMin && bi && biBackoff > 0) {
             biBackoff = (bi.qMin * biBackoff) / (bi.qMin + biBackoff);
           }
-          const biLevel = bi?.p.get(e.word) ?? biBackoff;
-          base += lp * (tri?.p.get(e.word)
-            ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel);
+          const biHit = bi?.p.get(e.word);
+          const triHit = tri?.p.get(e.word);
+          const biLevel = biHit ?? biBackoff;
+          const pNgram = triHit ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel;
+          if (hasNeural) {
+            const nRank = e.rank?.[lang.id] ?? -1;
+            base += lp * mixWithNeural(j, pNgram, uni, nRank, biHit !== undefined || triHit !== undefined);
+          } else {
+            base += lp * pNgram;
+          }
         }
         if (pers) {
           const lowWord = casedWord.toLowerCase();
@@ -1663,11 +1805,12 @@ export class Predictor {
     }
 
     // Score any extension-tier successors present in the active bigram or
-    // trigram lists (<= 32..48 items per language) without scanning the 400k
-    // extension tail. Core/shared/personal entries were already scored above.
+    // trigram lists (<= 32..48 items per language) plus high-probability
+    // neural extension words (`hotExtIds`) without scanning the 400k tail.
     let extCtxWords = null;
-    if (biKnown || triKnown) {
+    if (biKnown || triKnown || hasNeural) {
       for (let j = 0; j < this.langs.length; j++) {
+        const lang = this.langs[j];
         const bi = succ[j];
         if (bi) {
           for (const w of bi.p.keys()) {
@@ -1681,6 +1824,16 @@ export class Predictor {
         if (tri) {
           for (const w of tri.p.keys()) {
             if (!this.coreByWord.has(w) && !this.sharedExtByWord.has(w) && !this.personalScoredWords.has(w)) {
+              if (!extCtxWords) extCtxWords = new Set();
+              extCtxWords.add(w);
+            }
+          }
+        }
+        const nm = lang.neural;
+        if (nm && neuralProbs[j]) {
+          for (let k = 0; k < nm.hotExtCount; k++) {
+            const w = lang.vocabByRank[nm.hotExtIds[k] - 1];
+            if (w && !this.coreByWord.has(w) && !this.sharedExtByWord.has(w) && !this.personalScoredWords.has(w)) {
               if (!extCtxWords) extCtxWords = new Set();
               extCtxWords.add(w);
             }
@@ -1717,8 +1870,16 @@ export class Predictor {
             }
             const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
             backedOffExt += lp * triMult * biBackoff;
-            const biLevel = bi?.p.get(w) ?? biBackoff;
-            base += lp * (tri?.p.get(w) ?? (triMult * biLevel));
+            const biHit = bi?.p.get(w);
+            const triHit = tri?.p.get(w);
+            const biLevel = biHit ?? biBackoff;
+            const pNgram = triHit ?? (triMult * biLevel);
+            if (hasNeural) {
+              const nRank = lang.rankByWord.get(w) ?? -1;
+              base += lp * mixWithNeural(j, pNgram, uni, nRank, biHit !== undefined || triHit !== undefined);
+            } else {
+              base += lp * pNgram;
+            }
           }
           if (pers) {
             const lowWord = casedWord.toLowerCase();
@@ -1729,7 +1890,7 @@ export class Predictor {
           }
           const score = mult * base;
           if (score > 0) {
-            totalScore += (p && exact) ? Math.max(0, score - backedOffExt) : score;
+            totalScore += (!hasNeural && p && exact) ? Math.max(0, score - backedOffExt) : score;
             const isTypo = mult !== 1;
             const targetBuf = isTypo ? topTypo : topExact;
             if (targetBuf.length < bufCap || score > targetBuf[bufCap - 1][0]) {
@@ -1740,7 +1901,13 @@ export class Predictor {
       }
     }
 
-    // Fast columnar extension scan for non-empty prefixes.
+    // Fast columnar extension scan for non-empty prefixes. Because every
+    // remaining entry in lang.extWords belongs to strictly one language,
+    // has zero core n-gram hits, and has zero personal counts (learned/pinned
+    // and blocked ext entries are shadowed above), its exact score is
+    // langWeight * lang.extProbs[idx] (or mixed with neuralProbs[j]). Since
+    // tail entries past nm.nWords stay strictly monotonic in unigram
+    // probability, at most `limit` tail entries need to be visited.
     if (p) {
       const pLen = p.length;
       for (let j = 0; j < this.langs.length; j++) {
@@ -1750,14 +1917,19 @@ export class Predictor {
         const tri = succ2[j];
         const biMult = bi ? bi.gamma : (biKnown ? CTX_MISS : 1);
         const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
-        const outerWeight = prior[lang.id] * triMult * (pers ? (1 - PERSONAL_WEIGHT) : 1);
+        const lpPers = prior[lang.id] * (pers ? (1 - PERSONAL_WEIGHT) : 1);
+        const outerWeight = lpPers * triMult;
         const langWeight = outerWeight * biMult;
-        if (langWeight <= 0) continue;
+        const nProbs = neuralProbs[j];
+        const hasSkippedNeural = !nProbs && hasNeural && Boolean(lang.neural);
+        if (!nProbs && !hasSkippedNeural && langWeight <= 0) continue;
+        if ((nProbs || hasSkippedNeural) && lpPers <= 0) continue;
         const useQ = this.useQMin && bi && bi.qMin > 0;
         const qMin = useQ ? bi.qMin : 0;
 
         const shadowed = this.shadowedExt.get(lang.id) ?? null;
-        if (!punctPrefix && pLen <= 4 && lang.extSorted && limit <= EXT_BUCKET_CAP) {
+        if (!nProbs && !punctPrefix && pLen <= 4 && lang.extSorted && limit <= EXT_BUCKET_CAP) {
+          const alpha = lang.neuralAlpha;
           const bucket = pLen === 1 ? lang.extFirst.get(p)
             : pLen === 2 ? lang.extTwo.get(p)
               : pLen === 3 ? lang.extThree.get(p)
@@ -1774,7 +1946,11 @@ export class Predictor {
                 if (adj.langId === lang.id && adj.key.startsWith(p)) probSum -= adj.prob;
               }
             }
-            if (probSum > 0) totalScore += langWeight * probSum;
+            if (probSum > 0) {
+              totalScore += hasSkippedNeural
+                ? ((1 - alpha) * langWeight + alpha * lpPers) * probSum
+                : langWeight * probSum;
+            }
           }
           let picked = 0;
           for (let k = 0; k < bucket.length && picked < limit; k++) {
@@ -1784,7 +1960,13 @@ export class Predictor {
             const word = lang.extWords[idx];
             if (extCtxWords?.has(word)) continue;
             const rawBi = biMult * prob;
-            const s = outerWeight * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
+            const biClamped = useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi;
+            const pNgram = triMult * biClamped;
+            const s = hasSkippedNeural
+              ? lpPers * (logLinear
+                ? ((pNgram > 1e-12 ? pNgram : 1e-12) ** (1 - alpha)) * ((prob > 1e-12 ? prob : 1e-12) ** alpha)
+                : ((1 - alpha) * pNgram + alpha * prob))
+              : lpPers * pNgram;
             if (topExact.length >= bufCap && s <= topExact[bufCap - 1][0]) break;
             const outWord = applyPrefixCase(word, prefix);
             if (blocked?.has(word) || blocked?.has(outWord)) continue;
@@ -1797,8 +1979,12 @@ export class Predictor {
               : pLen === 2 ? lang.extTwo.get(p)
                 : lang.extFirst.get(p);
           if (!bucket?.length) continue;
+          const nm = lang.neural;
+          const nWordsCap = nm && nProbs ? nm.nWords : 0;
+          const alpha = lang.neuralAlpha;
+          const unkPerUni = nProbs ? nProbs[0] * lang.neuralUnkFactor : 0;
           const canStopEarly = lang.extSorted && !needProbs;
-          let picked = 0;
+          let tailPicked = 0;
           let visitedProb = 0;
           for (let k = 0; k < bucket.length; k++) {
             const idx = bucket[k];
@@ -1814,15 +2000,34 @@ export class Predictor {
             const outWord = applyPrefixCase(word, prefix);
             if (blocked?.has(word) || blocked?.has(outWord)) continue;
             const rawBi = biMult * prob;
-            const s = outerWeight * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
+            const pNgram = triMult * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
+            const r = lang.extRanks[idx];
+            const inNeural = r < nWordsCap;
+            let s;
+            if (nProbs) {
+              const pNeural = inNeural ? nProbs[r + 1] : (unkPerUni * prob);
+              s = lpPers * (logLinear
+                ? ((pNgram > 1e-12 ? pNgram : 1e-12) ** (1 - alpha)) * ((pNeural > 1e-12 ? pNeural : 1e-12) ** alpha)
+                : ((1 - alpha) * pNgram + alpha * pNeural));
+            } else if (hasSkippedNeural) {
+              s = lpPers * (logLinear
+                ? ((pNgram > 1e-12 ? pNgram : 1e-12) ** (1 - alpha)) * ((prob > 1e-12 ? prob : 1e-12) ** alpha)
+                : ((1 - alpha) * pNgram + alpha * prob));
+            } else {
+              s = lpPers * pNgram;
+            }
             totalScore += s;
             visitedProb += prob;
-            if (!lang.extSorted || picked < limit) {
+            if (inNeural) {
               if (topExact.length < bufCap || s > topExact[bufCap - 1][0]) {
                 insertTopK(topExact, bufCap, s, outWord, false);
               }
-              picked++;
-              if (canStopEarly && (picked >= limit || (topExact.length >= bufCap && s <= topExact[bufCap - 1][0]))) break;
+            } else if (!lang.extSorted || tailPicked < limit) {
+              if (topExact.length < bufCap || s > topExact[bufCap - 1][0]) {
+                insertTopK(topExact, bufCap, s, outWord, false);
+              }
+              tailPicked++;
+              if (canStopEarly && (tailPicked >= limit || (topExact.length >= bufCap && s <= topExact[bufCap - 1][0]))) break;
             }
           }
           if (needProbs && !punctPrefix && pLen <= 3 && lang.extSorted) {
@@ -1835,7 +2040,16 @@ export class Predictor {
                 if (adj.langId === lang.id && adj.key.startsWith(p)) probSum -= adj.prob;
               }
             }
-            if (probSum > visitedProb) totalScore += langWeight * (probSum - visitedProb);
+            const remProb = probSum - visitedProb;
+            if (remProb > 0) {
+              if (nProbs && !logLinear) {
+                totalScore += ((1 - alpha) * langWeight + alpha * lpPers * unkPerUni) * remProb;
+              } else if (hasSkippedNeural && !logLinear) {
+                totalScore += ((1 - alpha) * langWeight + alpha * lpPers) * remProb;
+              } else {
+                totalScore += langWeight * remProb;
+              }
+            }
           }
         }
       }
@@ -1868,15 +2082,24 @@ export class Predictor {
           if (mult <= 0) continue;
           let base = 0;
           for (let j = 0; j < this.langs.length; j++) {
-            const lid = this.langs[j].id;
+            const lang = this.langs[j];
+            const lid = lang.id;
             const uni = e.p[lid] ?? 0;
             if (!uni) continue;
             const bi = succ[j];
             const tri = succ2[j];
             let biBackoff = (bi ? bi.gamma : (biKnown ? CTX_MISS : 1)) * uni;
             if (this.useQMin && bi && biBackoff > 0) biBackoff = (bi.qMin * biBackoff) / (bi.qMin + biBackoff);
-            const biLevel = bi?.p.get(e.word) ?? biBackoff;
-            base += prior[lid] * (tri?.p.get(e.word) ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel);
+            const biHit = bi?.p.get(e.word);
+            const triHit = tri?.p.get(e.word);
+            const biLevel = biHit ?? biBackoff;
+            const pNgram = triHit ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel;
+            if (hasNeural) {
+              const nRank = e.rank?.[lid] ?? -1;
+              base += prior[lid] * mixWithNeural(j, pNgram, uni, nRank, biHit !== undefined || triHit !== undefined);
+            } else {
+              base += prior[lid] * pNgram;
+            }
           }
           if (pers) base *= (1 - PERSONAL_WEIGHT);
           const score = mult * base;
@@ -1903,8 +2126,16 @@ export class Predictor {
         const tri = succ2[j];
         const biMult = bi ? bi.gamma : (biKnown ? CTX_MISS : 1);
         const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
-        const outerWeight = prior[lang.id] * triMult * (pers ? (1 - PERSONAL_WEIGHT) : 1);
-        if (outerWeight * biMult <= 0) continue;
+        const lpPers = prior[lang.id] * (pers ? (1 - PERSONAL_WEIGHT) : 1);
+        const outerWeight = lpPers * triMult;
+        const nProbs = neuralProbs[j];
+        const hasSkippedNeural = !nProbs && hasNeural && Boolean(lang.neural);
+        if (!nProbs && !hasSkippedNeural && outerWeight * biMult <= 0) continue;
+        if ((nProbs || hasSkippedNeural) && lpPers <= 0) continue;
+        const nm = lang.neural;
+        const nWordsCap = nm && nProbs ? nm.nWords : 0;
+        const alpha = lang.neuralAlpha;
+        const unkPerUni = nProbs ? nProbs[0] * lang.neuralUnkFactor : 0;
         const useQ = this.useQMin && bi && bi.qMin > 0;
         const qMin = useQ ? bi.qMin : 0;
         const shadowed = this.shadowedExt.get(lang.id) ?? null;
@@ -1919,8 +2150,23 @@ export class Predictor {
             const prob = lang.extProbs[idx];
             if (prob <= 0 || shadowed?.has(idx)) continue;
             const rawBi = biMult * prob;
-            const baseS = outerWeight * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
-            if (topTypo.length >= bufCap && EDIT_PENALTY * baseS <= topTypo[bufCap - 1][0] && !this.typoScorer) {
+            const pNgram = triMult * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
+            const r = lang.extRanks[idx];
+            const inNeural = r < nWordsCap;
+            let baseS;
+            if (nProbs) {
+              const pNeural = inNeural ? nProbs[r + 1] : (unkPerUni * prob);
+              baseS = lpPers * (logLinear
+                ? ((pNgram > 1e-12 ? pNgram : 1e-12) ** (1 - alpha)) * ((pNeural > 1e-12 ? pNeural : 1e-12) ** alpha)
+                : ((1 - alpha) * pNgram + alpha * pNeural));
+            } else if (hasSkippedNeural) {
+              baseS = lpPers * (logLinear
+                ? ((pNgram > 1e-12 ? pNgram : 1e-12) ** (1 - alpha)) * ((prob > 1e-12 ? prob : 1e-12) ** alpha)
+                : ((1 - alpha) * pNgram + alpha * prob));
+            } else {
+              baseS = lpPers * pNgram;
+            }
+            if (!inNeural && topTypo.length >= bufCap && EDIT_PENALTY * baseS <= topTypo[bufCap - 1][0] && !this.typoScorer) {
               if (lang.extSorted) break;
               continue;
             }
