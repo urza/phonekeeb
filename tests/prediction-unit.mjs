@@ -23,8 +23,12 @@ const p = new Predictor([
   { id: 'cs', words: WORDS_CS, bigrams: BIGRAMS_CS },
 ]);
 
-check('matchKey folds diacritics and apostrophes',
-  matchKey("don't") === 'dont' && stripDiacritics('řekl') === 'rekl');
+check('matchKey folds diacritics, apostrophes, and clitic hyphens',
+  matchKey("don't") === 'dont'
+    && matchKey('je-li') === 'jeli'
+    && matchKey('není-li') === 'nenili'
+    && matchKey('chcete-li') === 'chceteli'
+    && stripDiacritics('řekl') === 'rekl');
 
 // Diacritics restoration: a fully typed base-letter word offers its
 // accented form first.
@@ -194,6 +198,38 @@ check('predictWithScores marks typo and verbatim entries',
   JSON.stringify(scoredTypo));
 check('predictWithScores handles zero limit safely',
   p.predictWithScores('hel', 0).length === 0);
+
+// --- Step 2: clitic matching + columnar ext indexing equivalence ------
+const cliticPred = new Predictor([
+  { id: 'cs', words: [['je', 1000], ['jeli', 80], ['chcete', 200]], bigrams: {} },
+]);
+cliticPred.addWords('cs', [['je-li', 40], ['chcete-li', 25], ['není-li', 15]]);
+check('gesture-typed jeli and chceteli match hyphenated Czech -li clitics',
+  cliticPred.predict('jeli', 5).includes('je-li')
+    && cliticPred.predict('chceteli', 5)[0] === 'chcete-li'
+    && cliticPred.predict('nenili', 5)[0] === 'není-li'
+    && cliticPred.predict('Jeli', 5).includes('Je-li')
+    && cliticPred.predict('je-', 5)[0] === 'je-li'
+    && cliticPred.predict('je-l', 5)[0] === 'je-li',
+  JSON.stringify([cliticPred.predict('jeli', 5), cliticPred.predict('je-l', 5)]));
+
+const sharedExtPm = new PersonalModel(null);
+sharedExtPm.learn('nervy');
+p.setPersonal(sharedExtPm);
+check('learned sharedExtByWord entry is not double-counted in predictWithScores',
+  p.predictWithScores('nervy', 5)[0]?.prob > 0.9,
+  JSON.stringify(p.predictWithScores('nervy', 5)[0]));
+
+const vesselPm = new PersonalModel(null);
+vesselPm.learn('vessel', { prev: 'my' });
+vesselPm.pin('Vessel');
+vesselPm.learn('Vessel', { prev: 'my' });
+p.setPersonal(vesselPm);
+check('pinned cased ext word Vessel upgrades to next-word and typo tiers even after 1x lowercase sighting',
+  p.predict('', 6, { prev: 'my', recent: ['my'] }).includes('Vessel')
+    && p.predict('vessez', 6, { prev: 'my', recent: ['my'] }).includes('Vessel'),
+  JSON.stringify([p.predict('', 6, { prev: 'my', recent: ['my'] }), p.predict('vessez', 6, { prev: 'my', recent: ['my'] })]));
+p.setPersonal(null);
 
 const predSource = await (await import('node:fs/promises')).readFile(
   new URL('../prediction.js', import.meta.url), 'utf8',

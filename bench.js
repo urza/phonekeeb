@@ -162,7 +162,7 @@ async function run() {
   await frame();
   const stamp = Date.now();
   t = performance.now();
-  const [xen, xcs] = await step('fetching the extension tier, 3.4 MB', Promise.all([
+  const [xen, xcs] = await step('fetching the extension tier, 8.6 MB', Promise.all([
     coldImport('./words-ext-en.js', stamp),
     coldImport('./words-ext-cs.js', stamp),
   ]));

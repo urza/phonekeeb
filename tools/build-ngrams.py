@@ -92,14 +92,14 @@ def discount(counts):
 def count_pairs(dump_path, vocab):
     pairs = Counter()
     lines = 0
-    opener = gzip.open if str(dump_path).endswith('.gz') else open
-    f = opener(dump_path, 'rt', encoding='utf-8', errors='replace')
-    try:
+    with bw.open_dump(dump_path) as f:
         for idx, line in enumerate(f):
             lines += 1
             if idx % HOLDOUT_MOD == 0:
                 continue  # held out for the eval harness
-            line = line.lower().replace('’', "'")
+            line = line.lower()
+            if '’' in line:
+                line = line.replace('’', "'")
             if '{' in line:
                 line = bw.ASS_TAGS.sub(' ', line)
             if "'" in line:
@@ -117,10 +117,6 @@ def count_pairs(dump_path, vocab):
                     pairs[(prev, tok)] += 1
                 trail = wt[len(wt.rstrip(bw.EDGE_PUNCT)):]
                 prev = None if any(c in CLAUSE_END for c in trail) else tok
-    except EOFError:
-        pass  # range-truncated gzip: keep everything read so far
-    finally:
-        f.close()
     return pairs, lines
 
 

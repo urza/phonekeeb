@@ -14,21 +14,29 @@
 // language's probabilities, so mid-English-sentence Czech candidates
 // sink instead of being forbidden.
 
+const NON_ASCII = /[^\x00-\x7f]/;
+const HAS_IN_WORD_PUNCT = /['’-]/;
+const STRIP_IN_WORD_PUNCT = /['’-]/g;
+
 // The gesture alphabet has no diacritics, so candidates match on a
 // stripped key: typing "rek" can suggest "řekl", and a fully typed
 // "tata" restores to "táta". The display keeps the real spelling.
 export function stripDiacritics(word) {
-  // ̀-ͯ = the combining diacritical marks NFD splits off.
-  return word.normalize('NFD').replace(/[̀-ͯ]/g, '');
+  if (!NON_ASCII.test(word)) return word;
+  // \u0300-\u036f = the combining diacritical marks NFD splits off.
+  return word.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
-// The gesture alphabet has no apostrophe either, so typing "dont" must
-// find "don't" and a fully typed "its" must offer "it's": match keys
-// drop apostrophes on top of the diacritics strip, and fold to
-// lowercase so explicitly cased personal words ("OSN", "iPhone") index
-// and match alongside lowercase entries.
+// The gesture alphabet has neither apostrophes nor hyphens, so typing
+// "dont" must find "don't", "its" must offer "it's", and "jeli" or
+// "chceteli" must find Czech "-li" clitics ("je-li", "chcete-li").
+// Keys also fold to lowercase so explicitly cased personal words
+// ("OSN", "iPhone") index and match alongside lowercase entries.
 export function matchKey(word) {
-  return stripDiacritics(word).toLowerCase().replace(/['’]/g, '');
+  const s = NON_ASCII.test(word)
+    ? word.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    : word.toLowerCase();
+  return HAS_IN_WORD_PUNCT.test(s) ? s.replace(STRIP_IN_WORD_PUNCT, '') : s;
 }
 
 // Transfer deliberate uppercase from the user's typed prefix onto a
@@ -810,16 +818,49 @@ function decodeSuccessors(packed) {
   return { p, gamma };
 }
 
+const EXT_BUCKET_CAP = 64; // max entries needed in 1- and 2-letter buckets
+
+function pushCappedBucket(map, sums, key, idx, p, sorted) {
+  sums.set(key, (sums.get(key) ?? 0) + p);
+  let b = map.get(key);
+  if (!b) map.set(key, (b = []));
+  if (!sorted || b.length < EXT_BUCKET_CAP) b.push(idx);
+}
+
+function pushBucket(map, sums, key, idx, p) {
+  let b = map.get(key);
+  if (!b) map.set(key, (b = []));
+  b.push(idx);
+  sums.set(key, (sums.get(key) ?? 0) + p);
+}
+
+// Maintain a small descending top-K buffer so empty-prefix and short-prefix
+// scans never allocate or sort thousands of losing [score, word, isTypo]
+// tuples per keystroke (which previously triggered 9+ ms GC pauses).
+// Ties preserve first-seen order, matching ES2019 stable Array.prototype.sort.
+function insertTopK(buf, cap, score, word, isTypo) {
+  const len = buf.length;
+  if (len >= cap && score <= buf[len - 1][0]) return;
+  let pos = len;
+  while (pos > 0 && score > buf[pos - 1][0]) pos--;
+  if (len < cap) {
+    buf.splice(pos, 0, [score, word, isTypo]);
+  } else {
+    for (let k = cap - 1; k > pos; k--) buf[k] = buf[k - 1];
+    buf[pos] = [score, word, isTypo];
+  }
+}
+
 export class Predictor {
-  // sources: [{ id, words, bigrams, trigrams }] — words as
-  // [word, count] arrays sorted by count descending, bigrams and
-  // trigrams in the packed string formats of tools/build-ngrams.py
+  // sources: [{ id, words, bigrams, trigrams }] where words is an array
+  // of [word, count] pairs sorted by count descending, and bigrams and
+  // trigrams use the packed string formats of tools/build-ngrams.py
   // and tools/build-trigrams.py; both optional (trigrams usually
   // arrive later via setTrigrams, lazy-loaded).
   constructor(sources) {
     this.langs = [];
     this.accentedCs = new Map(); // folded key -> max P among accented Czech words
-    const byWord = new Map(); // one entry per display word across languages
+    const coreByWord = new Map(); // one entry per core display word across languages
     for (const { id, words, bigrams = {}, trigrams = null } of sources) {
       // The core list's count sum is the probability denominator for
       // both tiers: ext counts arrive rescaled to this scale.
@@ -827,14 +868,16 @@ export class Predictor {
       const uniByKey = new Map(); // best P per match key, language evidence
       for (const [word, count] of words) {
         const p = count / sum;
-        const key = matchKey(word);
+        const stripped = stripDiacritics(word);
+        const low = stripped.toLowerCase();
+        const key = HAS_IN_WORD_PUNCT.test(low) ? low.replace(STRIP_IN_WORD_PUNCT, '') : low;
         if (!uniByKey.has(key)) uniByKey.set(key, p); // frequency order: first is max
-        if (id === 'cs' && stripDiacritics(word) !== word) {
+        if (id === 'cs' && stripped !== word) {
           const prev = this.accentedCs.get(key) ?? 0;
           if (p > prev) this.accentedCs.set(key, p);
         }
-        let e = byWord.get(word);
-        if (!e) byWord.set(word, (e = { word, key, p: {} }));
+        let e = coreByWord.get(word);
+        if (!e) coreByWord.set(word, (e = { word, key, p: {} }));
         e.p[id] = p;
       }
       // Successors as conditional probabilities, indexed by the head's
@@ -846,36 +889,106 @@ export class Predictor {
         const k = matchKey(head);
         if (!heads.has(k)) heads.set(k, decodeSuccessors(packed));
       }
-      const lang = { id, sum, uniByKey, heads, heads2: new Map() };
+      const lang = {
+        id,
+        sum,
+        uniByKey,
+        heads,
+        heads2: new Map(),
+        // Compact columnar storage for single-language unigram-only ext words,
+        // avoiding hundreds of thousands of { word, key, p, ext } heap objects.
+        extWords: [],
+        extKeys: [],
+        extProbs: [],
+        extIdxByWord: new Map(),
+        extLastP: Infinity,
+        extSorted: true,
+        extFirst: new Map(),
+        sumFirst: new Map(),
+        extTwo: new Map(),
+        sumTwo: new Map(),
+        extThree: new Map(),
+        sumThree: new Map(),
+        extFour: new Map(),
+        sumFour: new Map(),
+      };
       this.langs.push(lang);
       if (trigrams) this.setTrigrams(id, trigrams);
     }
-    this.byWord = byWord;
-    this.entries = [...byWord.values()];
-    this.known = new Set(byWord.keys());
-    // Two indexes over the same entries, both there so vocabulary size
-    // stops driving per-keystroke cost (measured 2026-08-30: a 483000
-    // word list took 65 ms for one next-word strip against 8.5 ms for
-    // 60000, on a desktop). Kept as plain arrays, which is what the
-    // scan wants and what the Swift port will hold.
-    this.byFirst = new Map(); // first letter of the match key -> entries
-    this.coreEntries = [];    // entries that carry context, see predict()
-    for (const e of this.entries) this.index(e);
+    this.coreByWord = coreByWord;
+    this.coreEntries = [...coreByWord.values()];
+    this.coreByFirst = new Map(); // first letter of match key -> core entries
+    for (const e of this.coreEntries) {
+      const c = e.key[0] ?? '';
+      let b = this.coreByFirst.get(c);
+      if (!b) this.coreByFirst.set(c, (b = []));
+      b.push(e);
+    }
+    // Small overflow table (~a few hundred words) for ext words shared by
+    // multiple languages so single-language columnar arrays stay strictly
+    // monotonic in each language's unigram probability.
+    this.sharedExtByWord = new Map();
+    this.sharedExtByFirst = new Map();
     this.personal = null;
     this.personalEntries = [];
     this.personalExtEntries = [];
+    this.personalExactExtEntries = [];
+    this.shadowedExt = new Map(); // lang.id -> Set of shadowed ext indices
+    this.shadowedShared = new Set(); // sharedExtByWord keys shadowed by personalEntries
+    this.adjustedExt = []; // [{ langId, key, prob }] for exact totalScore accounting
     this.pinnedCase = new Map();
     this.personalVersion = -1;
   }
 
-  // File one entry into both indexes. Ext entries are unigram-only, so
-  // they never join coreEntries.
-  index(e) {
-    const c = e.key[0] ?? '';
-    let bucket = this.byFirst.get(c);
-    if (!bucket) this.byFirst.set(c, (bucket = []));
-    bucket.push(e);
-    if (!e.ext) this.coreEntries.push(e);
+  // Lazy view preserving compatibility with callers/tests that inspect
+  // predictor.entries without allocating 400k wrapper objects in normal use.
+  get entries() {
+    const out = [...this.coreEntries, ...this.sharedExtByWord.values()];
+    for (const lang of this.langs) {
+      for (let i = 0; i < lang.extWords.length; i++) {
+        if (lang.extProbs[i] < 0) continue;
+        out.push({
+          word: lang.extWords[i],
+          key: lang.extKeys[i],
+          p: { [lang.id]: lang.extProbs[i] },
+          ext: true,
+        });
+      }
+    }
+    return out;
+  }
+
+  // O(1) index lookup inside a single language's columnar ext arrays
+  // (4-letter Czech prefix buckets such as "nepr*" exceed 3,000 entries,
+  // so linear bucket scans would go quadratic across 469k addWords calls).
+  findLangExtIdx(lang, word) {
+    const idx = lang.extIdxByWord.get(word);
+    return idx !== undefined && lang.extProbs[idx] >= 0 ? idx : -1;
+  }
+
+  tombstoneLangExt(lang, idx) {
+    const oldP = lang.extProbs[idx];
+    if (oldP < 0) return 0;
+    lang.extProbs[idx] = -1;
+    lang.extIdxByWord.delete(lang.extWords[idx]);
+    const key = lang.extKeys[idx];
+    if (key.length >= 1) {
+      const k1 = key[0];
+      lang.sumFirst.set(k1, Math.max(0, (lang.sumFirst.get(k1) ?? 0) - oldP));
+    }
+    if (key.length >= 2) {
+      const k2 = key.slice(0, 2);
+      lang.sumTwo.set(k2, Math.max(0, (lang.sumTwo.get(k2) ?? 0) - oldP));
+    }
+    if (key.length >= 3) {
+      const k3 = key.slice(0, 3);
+      lang.sumThree.set(k3, Math.max(0, (lang.sumThree.get(k3) ?? 0) - oldP));
+    }
+    if (key.length >= 4) {
+      const k4 = key.slice(0, 4);
+      lang.sumFour.set(k4, Math.max(0, (lang.sumFour.get(k4) ?? 0) - oldP));
+    }
+    return oldP;
   }
 
   // Attach a language's trigram table ("w1 w2" contexts in the packed
@@ -896,28 +1009,86 @@ export class Predictor {
   // words with unigram counts only, lazy-loaded after first paint.
   // Counts arrive rescaled to the core list's corpus scale, so the
   // core sum stays the denominator. Ext entries are completion
-  // candidates only; the typo scan skips them (a one-edit jump to a
-  // rare tail word is nearly always wrong, and the edit check is the
-  // expensive branch of the per-keystroke scan).
+  // candidates only; the typo scan skips them.
   addWords(id, words) {
     const lang = this.langs.find((l) => l.id === id);
     if (!lang) return;
-    for (const [word, count] of words) {
+    const otherLangs = this.langs.filter((l) => l !== lang);
+    for (let wIdx = 0; wIdx < words.length; wIdx++) {
+      const [word, count] = words[wIdx];
       const p = count / lang.sum;
-      const key = matchKey(word);
+      const stripped = stripDiacritics(word);
+      const low = stripped.toLowerCase();
+      const key = HAS_IN_WORD_PUNCT.test(low) ? low.replace(STRIP_IN_WORD_PUNCT, '') : low;
       if (!lang.uniByKey.has(key)) lang.uniByKey.set(key, p);
-      if (id === 'cs' && stripDiacritics(word) !== word) {
+      if (id === 'cs' && stripped !== word) {
         const prev = this.accentedCs.get(key) ?? 0;
         if (p > prev) this.accentedCs.set(key, p);
       }
-      let e = this.byWord.get(word);
-      if (!e) {
-        this.byWord.set(word, (e = { word, key, p: {}, ext: true }));
-        this.entries.push(e);
-        this.index(e);
-        this.known.add(word);
+
+      // 1. Already a core word in any language: attach this language's P.
+      const core = this.coreByWord.get(word);
+      if (core) {
+        if (!(id in core.p)) core.p[id] = p;
+        continue;
       }
-      if (!(id in e.p)) e.p[id] = p;
+
+      // 2. Already in shared cross-language ext overflow.
+      const shared = this.sharedExtByWord.get(word);
+      if (shared) {
+        if (!(id in shared.p)) shared.p[id] = p;
+        continue;
+      }
+
+      // 3. Duplicate within this same language.
+      if (this.findLangExtIdx(lang, word, key) >= 0) continue;
+
+      // 4. Present in another language's columnar ext: promote both into
+      //    sharedExtByWord so single-language buckets remain pure.
+      let promoted = null;
+      for (let j = 0; j < otherLangs.length; j++) {
+        const other = otherLangs[j];
+        const oIdx = this.findLangExtIdx(other, word, key);
+        if (oIdx >= 0) {
+          const otherP = this.tombstoneLangExt(other, oIdx);
+          if (!promoted) promoted = { word, key, p: {}, ext: true };
+          promoted.p[other.id] = otherP;
+        }
+      }
+      if (promoted) {
+        promoted.p[id] = p;
+        this.sharedExtByWord.set(word, promoted);
+        const c = key[0] ?? '';
+        let b = this.sharedExtByFirst.get(c);
+        if (!b) this.sharedExtByFirst.set(c, (b = []));
+        b.push(promoted);
+        continue;
+      }
+
+      // 5. Pure single-language ext entry: store in columnar arrays.
+      //    1-, 2-, and 3-letter buckets cap at EXT_BUCKET_CAP (since every
+      //    entry in them matches in descending order), while 4-letter buckets
+      //    hold full index lists for 4+ prefixes.
+      const idx = lang.extWords.length;
+      if (p > lang.extLastP) lang.extSorted = false;
+      lang.extLastP = p;
+      lang.extWords.push(word);
+      lang.extKeys.push(key);
+      lang.extProbs.push(p);
+      lang.extIdxByWord.set(word, idx);
+      if (key.length >= 1) {
+        if (key.length === 1) pushBucket(lang.extFirst, lang.sumFirst, key[0], idx, p);
+        else pushCappedBucket(lang.extFirst, lang.sumFirst, key[0], idx, p, lang.extSorted);
+      }
+      if (key.length >= 2) {
+        if (key.length === 2) pushBucket(lang.extTwo, lang.sumTwo, key.slice(0, 2), idx, p);
+        else pushCappedBucket(lang.extTwo, lang.sumTwo, key.slice(0, 2), idx, p, lang.extSorted);
+      }
+      if (key.length >= 3) {
+        if (key.length === 3) pushBucket(lang.extThree, lang.sumThree, key, idx, p);
+        else pushCappedBucket(lang.extThree, lang.sumThree, key.slice(0, 3), idx, p, lang.extSorted);
+      }
+      if (key.length >= 4) pushBucket(lang.extFour, lang.sumFour, key.slice(0, 4), idx, p);
     }
     // Words the personal model enrolled may now be known: rebuild its
     // candidate entries so the scan never holds a word twice.
@@ -930,27 +1101,45 @@ export class Predictor {
     for (const lang of this.langs) lang.heads2 = new Map();
   }
 
+  maxStaticProb(lw) {
+    let maxP = 0;
+    const core = this.coreByWord.get(lw) ?? this.sharedExtByWord.get(lw);
+    if (core) {
+      for (const p of Object.values(core.p)) if (p > maxP) maxP = p;
+      return maxP;
+    }
+    const key = matchKey(lw);
+    for (let j = 0; j < this.langs.length; j++) {
+      const lang = this.langs[j];
+      const idx = this.findLangExtIdx(lang, lw, key);
+      if (idx >= 0 && lang.extProbs[idx] > maxP) maxP = lang.extProbs[idx];
+    }
+    return maxP;
+  }
+
   // True when word is an unaccented plain-ASCII token whose folded key
   // belongs to a much stronger accented Czech word ("dekuji" vs
   // "děkuji", "uz" vs "už", "ted" vs "teď"), while leaving real English
   // words ("me", "more", "plan", "let") and high-frequency Czech ASCII
   // homographs ("ze", "dal", "ji") unblocked.
   isStrippedCsTwin(word, ctx = {}) {
-    if (!word || stripDiacritics(word) !== word || /['’]/.test(word)) return false;
+    if (!word || stripDiacritics(word) !== word || HAS_IN_WORD_PUNCT.test(word)) return false;
     const low = word.toLowerCase();
     const accP = this.accentedCs.get(matchKey(low));
     if (!accP) return false;
-    const e = this.byWord.get(low);
-    const enP = e?.p.en ?? 0;
+    const enLang = this.langs.find((l) => l.id === 'en');
+    const enIdx = enLang ? this.findLangExtIdx(enLang, low) : -1;
+    const enP = this.coreByWord.get(low)?.p.en
+      ?? this.sharedExtByWord.get(low)?.p.en
+      ?? (enIdx >= 0 ? enLang.extProbs[enIdx] : 0);
     if (enP > 0) {
       const rawPre = ctx.recent?.length ? ctx.recent : [ctx.prev2, ctx.prev].filter(Boolean);
       const pre = rawPre.filter((x) => x && x.toLowerCase() !== low);
       const probe = pre.length ? pre : (ctx.next && ctx.next.toLowerCase() !== low ? [ctx.next] : []);
       if (probe.length && (this.langPosterior(probe).en ?? 0) >= 0.65) return false;
     }
-    if (!e) return true; // pure OOV stripped twin ("dekuji", "tata", "rekl")
-    let maxPlainP = 0;
-    for (const p of Object.values(e.p)) if (p > maxPlainP) maxPlainP = p;
+    const maxPlainP = this.maxStaticProb(low);
+    if (maxPlainP === 0) return true; // pure OOV stripped twin ("dekuji", "tata", "rekl")
     return accP >= 19 * maxPlainP;
   }
 
@@ -963,6 +1152,24 @@ export class Predictor {
     this.personalVersion = -1;
   }
 
+  resolveStaticEntry(word) {
+    const direct = this.coreByWord.get(word) ?? this.sharedExtByWord.get(word);
+    if (direct) return { entry: direct, langId: null, idx: -1 };
+    const key = matchKey(word);
+    for (let j = 0; j < this.langs.length; j++) {
+      const lang = this.langs[j];
+      const idx = this.findLangExtIdx(lang, word, key);
+      if (idx >= 0) {
+        return {
+          entry: { word, key, p: { [lang.id]: lang.extProbs[idx] }, ext: true },
+          langId: lang.id,
+          idx,
+        };
+      }
+    }
+    return null;
+  }
+
   // Candidate entries for learned words the static tables lack, plus
   // explicit casing overrides for pinned words ("OSN", "iPhone"),
   // rebuilt only when the model changed (at most once per committed word).
@@ -970,6 +1177,10 @@ export class Predictor {
     if (!this.personal) {
       this.personalEntries = [];
       this.personalExtEntries = [];
+      this.personalExactExtEntries = [];
+      this.shadowedExt = new Map();
+      this.shadowedShared = new Set();
+      this.adjustedExt = [];
       this.pinnedCase = new Map();
       return;
     }
@@ -977,26 +1188,55 @@ export class Predictor {
     this.personalVersion = this.personal.version;
     this.personalEntries = [];
     this.personalExtEntries = [];
+    this.personalExactExtEntries = [];
+    this.shadowedExt = new Map();
+    this.shadowedShared = new Set();
+    this.adjustedExt = [];
     this.pinnedCase = new Map();
     for (const w of this.personal.pinned) {
       if (w !== w.toLowerCase() && !this.personal.blocked.has(w)) {
         this.pinnedCase.set(w.toLowerCase(), w);
       }
     }
-    const extAdded = new Set();
+    const markShadowed = (langId, idx) => {
+      let set = this.shadowedExt.get(langId);
+      if (!set) this.shadowedExt.set(langId, (set = new Set()));
+      if (set.has(idx)) return;
+      set.add(idx);
+      const lang = this.langs.find((l) => l.id === langId);
+      if (lang && lang.extProbs[idx] > 0) {
+        this.adjustedExt.push({ langId, key: lang.extKeys[idx], prob: lang.extProbs[idx] });
+      }
+    };
+    for (const bw of this.personal.blocked) {
+      if (bw === bw.toLowerCase()) {
+        const hit = this.resolveStaticEntry(bw);
+        if (hit && hit.langId) markShadowed(hit.langId, hit.idx);
+      }
+    }
+    const extByWord = new Map(); // static ext word -> { entry, maxCount }
     for (const [word, count] of this.personal.uni) {
-      if (count < PERSONAL_MIN_COUNT || this.personal.blocked.has(word)) continue;
+      if (count < 1 || this.personal.blocked.has(word)) continue;
       const lw = word.toLowerCase();
-      const staticEntry = this.byWord.get(word) ?? (this.pinnedCase.get(lw) === word ? this.byWord.get(lw) : null);
-      if (staticEntry) {
-        if (staticEntry.ext && !extAdded.has(staticEntry.word)) {
-          extAdded.add(staticEntry.word);
-          this.personalExtEntries.push(staticEntry);
+      const hit = this.resolveStaticEntry(word)
+        ?? (this.pinnedCase.get(lw) === word ? this.resolveStaticEntry(lw) : null);
+      if (hit) {
+        if (hit.entry.ext) {
+          if (hit.langId) markShadowed(hit.langId, hit.idx);
+          else this.shadowedShared.add(hit.entry.word);
+          const cur = extByWord.get(hit.entry.word);
+          if (!cur) extByWord.set(hit.entry.word, { entry: hit.entry, maxCount: count });
+          else if (count > cur.maxCount) cur.maxCount = count;
         }
         continue;
       }
+      if (count < PERSONAL_MIN_COUNT) continue;
       if (word === lw && this.pinnedCase.has(lw)) continue;
       this.personalEntries.push({ word, key: matchKey(word), p: {} });
+    }
+    for (const { entry, maxCount } of extByWord.values()) {
+      if (maxCount >= PERSONAL_MIN_COUNT) this.personalExtEntries.push(entry);
+      else this.personalExactExtEntries.push(entry);
     }
   }
 
@@ -1036,18 +1276,10 @@ export class Predictor {
     return prior;
   }
 
-  // Top suggestions for a typed prefix. context.prev is the word
-  // directly before (empty when punctuation intervenes; it feeds the
-  // bigram), context.recent the last words before the prefix, oldest
-  // first (they feed the language posterior), context.start true when
-  // the prefix opens a message or line (it feeds the personal model's
-  // SENT_START bigrams). A plain-string context is accepted as the
-  // previous word, the pre-mixed calling shape.
-  // Top suggestions with raw scores and normalized candidate posterior
-  // probabilities (`{ word, score, prob, typo, verbatim }`), sharing the
-  // exact pipeline of predict() while exposing confidence margins for
-  // standalone autocorrect and inline completion hosts.
-  predictWithScores(prefix, limit = 5, context = {}) {
+  // Internal scoring pipeline shared by predict() and predictWithScores().
+  // When needProbs is false, prefixes of length >= 4 can also stop scanning
+  // a language's 3-letter ext bucket as soon as `limit` candidates match.
+  _scoreCandidates(prefix, limit = 5, context = {}, needProbs = true) {
     if (limit <= 0) return [];
     if (typeof context === 'string') context = { prev: context, recent: [context] };
     const { prev = '', prev2 = '', recent = [], start = false } = context;
@@ -1055,50 +1287,26 @@ export class Predictor {
     const prior = this.langPosterior(recent);
     const prevKey = prev ? matchKey(prev) : '';
     const succ = this.langs.map((l) => (prevKey ? l.heads.get(prevKey) : undefined));
-    // context.prev2 is the word before prev, set only when the three
-    // are separated by spaces alone; it addresses the trigram tables.
     const prev2Key = prev2 ? matchKey(prev2) : '';
     const ctx2 = prev2Key && prevKey ? `${prev2Key} ${prevKey}` : '';
     const succ2 = this.langs.map((l) => (ctx2 ? l.heads2.get(ctx2) : undefined));
-    // A language that HOLDS the context uses that entry's own gamma. The
-    // flat CTX_MISS survives for the cross-language case: when ANY
-    // language knows the context, a language without it takes CTX_MISS
-    // on that level too. Otherwise the discount punishes only the
-    // language that has real evidence, and wrong-language unigram giants
-    // float to the top ("know" outranking every Czech word after "si").
-    // Do not fold this into gamma: a missing entry has no gamma to give.
-    // Absent tables (trigrams not loaded) still change nothing: then no
-    // language knows the context and no discount applies.
     const biKnown = succ.some(Boolean);
     const triKnown = succ2.some(Boolean);
     this.syncPersonalEntries();
     const pers = this.personal?.total ? this.personal : null;
     const personalCtx = { prevKey, prev2Key, atStart: start };
-    // Blocked words never surface, whichever table holds them: blocking
-    // a corpus word is the only way to stop the static list offering
-    // it, so this check cannot live inside the personal model. Read
-    // from this.personal, not from pers: a store that holds nothing but
-    // block decisions still has to enforce them.
     const blocked = this.personal?.blocked.size ? this.personal.blocked : null;
 
-    // Which entries can win this strip. Scanning all of them is only
-    // necessary when the prefix is empty, and even then it is not:
-    //
-    // - empty prefix (the next-word strip): an ext entry has no pair
-    //   data at all (build-ngrams.py counts a pair only when both words
-    //   are core vocabulary), and its unigram probability is below
-    //   every core word's by construction. So no unlearned ext word can
-    //   reach a 6-slot strip that 6000 core words compete for. Core +
-    //   personally learned/pinned ext words only.
-    // - a typed prefix: exact matches all share the first letter, so
-    //   one bucket holds them. The typo branch needs entries the prefix
-    //   does NOT match, and skips unlearned ext entries, so scanning
-    //   coreEntries + personalExtEntries covers it. The two branches are
-    //   exclusive on any one entry (startsWith decides), so nothing is
-    //   scored twice.
+    const punctPrefix = HAS_IN_WORD_PUNCT.test(prefix)
+      ? stripDiacritics(prefix).toLowerCase().replace(/’/g, "'")
+      : '';
+    const sharedList = p ? this.sharedExtByFirst.get(p[0]) : null;
     const lists = [];
     if (p) {
-      lists.push([this.byFirst.get(p[0]) ?? [], 'exact', false]);
+      lists.push([this.coreByFirst.get(p[0]) ?? [], 'exact', false]);
+      if (sharedList?.length) lists.push([sharedList, 'exact', false]);
+      if (this.personalExtEntries.length) lists.push([this.personalExtEntries, 'exact', false]);
+      if (this.personalExactExtEntries.length) lists.push([this.personalExactExtEntries, 'exact', false]);
       if (p.length > 1) {
         lists.push([this.coreEntries, 'typo', false]);
         if (this.personalExtEntries.length) lists.push([this.personalExtEntries, 'typo', true]);
@@ -1107,33 +1315,36 @@ export class Predictor {
       lists.push([this.coreEntries, 'both', false]);
       if (this.personalExtEntries.length) lists.push([this.personalExtEntries, 'both', true]);
     }
-    lists.push([this.personalEntries, 'both', true]);
+    if (this.personalEntries.length) lists.push([this.personalEntries, 'both', true]);
 
-    const scored = [];
+    // Cap exact and typo candidate buffers separately at limit + 4 so
+    // core scans never allocate/sort 6,000 tuples on empty prefixes while
+    // keeping exact tie order and full capped-typo refill intact.
+    const bufCap = limit + 4;
+    const topExact = [];
+    const topTypo = [];
     let totalScore = 0;
     for (const [list, mode, allowExtTypo] of lists) {
+      const isSharedScan = list === sharedList;
       for (const e of list) {
+        if (isSharedScan && this.shadowedShared.has(e.word)) continue;
         const casedWord = this.pinnedCase.get(e.word) ?? e.word;
         const outWord = applyPrefixCase(casedWord, prefix);
         if (blocked?.has(e.word) || blocked?.has(casedWord) || blocked?.has(outWord)) continue;
         let mult = 1;
-        const exact = e.key.startsWith(p);
+        const keyExact = e.key.startsWith(p);
+        if (keyExact && punctPrefix && !stripDiacritics(casedWord).toLowerCase().replace(/’/g, "'").startsWith(punctPrefix)) {
+          continue;
+        }
+        const exact = keyExact;
         if (exact ? mode === 'typo' : mode === 'exact') continue;
         if (!exact) {
-          // Typo hypotheses: one edit inside the prefix, admitted at a
-          // heavy discount. A 1-letter prefix is skipped: within one
-          // edit it would match the whole vocabulary. Unlearned ext
-          // entries are skipped too (see addWords).
           if (p.length < 2 || (e.ext && !allowExtTypo) || !withinOneEditPrefix(e.key, p)) continue;
           mult = EDIT_PENALTY;
         }
         let base = 0;
         for (let j = 0; j < this.langs.length; j++) {
           const lp = prior[this.langs[j].id];
-          // Backoff down the chain. A KNOWN context that misses the word
-          // hands the level below its own gamma; an unknown context
-          // starts at the next level undiscounted, so absent tables
-          // (trigrams not loaded yet) change nothing.
           const uni = e.p[this.langs[j].id] ?? 0;
           const bi = succ[j];
           const tri = succ2[j];
@@ -1142,8 +1353,6 @@ export class Predictor {
           base += lp * (tri?.p.get(e.word)
             ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel);
         }
-        // The personal model blends in language-free: the user's own
-        // words are their language, so no prior scales them down.
         if (pers) {
           const lowWord = casedWord.toLowerCase();
           const persP = pers.prob(casedWord, personalCtx)
@@ -1153,15 +1362,114 @@ export class Predictor {
         const score = mult * base;
         if (score > 0) {
           totalScore += score;
-          scored.push([score, outWord, mult !== 1]);
+          const isTypo = mult !== 1;
+          const targetBuf = isTypo ? topTypo : topExact;
+          if (targetBuf.length < bufCap || score > targetBuf[bufCap - 1][0]) {
+            insertTopK(targetBuf, bufCap, score, outWord, isTypo);
+          }
         }
       }
     }
+
+    // Fast columnar extension scan for non-empty prefixes. Because every
+    // remaining entry in lang.extWords belongs to strictly one language,
+    // has zero core n-gram hits, and has zero personal counts (learned/pinned
+    // and blocked ext entries are shadowed above), its exact score is
+    // langWeight * lang.extProbs[idx]. Since buckets stay in descending
+    // probability order, at most `limit` unshadowed entries from each
+    // language can ever enter the top-`limit` strip.
+    if (p) {
+      const pLen = p.length;
+      for (let j = 0; j < this.langs.length; j++) {
+        const lang = this.langs[j];
+        if (!lang.extWords.length) continue;
+        const bi = succ[j];
+        const tri = succ2[j];
+        const biMult = bi ? bi.gamma : (biKnown ? CTX_MISS : 1);
+        const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
+        const langWeight = prior[lang.id] * triMult * biMult * (pers ? (1 - PERSONAL_WEIGHT) : 1);
+        if (langWeight <= 0) continue;
+
+        const shadowed = this.shadowedExt.get(lang.id) ?? null;
+        if (!punctPrefix && pLen <= 4 && lang.extSorted && limit <= EXT_BUCKET_CAP) {
+          const bucket = pLen === 1 ? lang.extFirst.get(p)
+            : pLen === 2 ? lang.extTwo.get(p)
+              : pLen === 3 ? lang.extThree.get(p)
+                : lang.extFour.get(p);
+          if (!bucket?.length) continue;
+          if (needProbs) {
+            let probSum = (pLen === 1 ? lang.sumFirst.get(p)
+              : pLen === 2 ? lang.sumTwo.get(p)
+                : pLen === 3 ? lang.sumThree.get(p)
+                  : lang.sumFour.get(p)) ?? 0;
+            if (this.adjustedExt.length) {
+              for (let a = 0; a < this.adjustedExt.length; a++) {
+                const adj = this.adjustedExt[a];
+                if (adj.langId === lang.id && adj.key.startsWith(p)) probSum -= adj.prob;
+              }
+            }
+            if (probSum > 0) totalScore += langWeight * probSum;
+          }
+          let picked = 0;
+          for (let k = 0; k < bucket.length && picked < limit; k++) {
+            const idx = bucket[k];
+            const prob = lang.extProbs[idx];
+            if (prob <= 0 || shadowed?.has(idx)) continue;
+            const s = langWeight * prob;
+            if (topExact.length >= bufCap && s <= topExact[bufCap - 1][0]) break;
+            const word = lang.extWords[idx];
+            const outWord = applyPrefixCase(word, prefix);
+            if (blocked?.has(word) || blocked?.has(outWord)) continue;
+            insertTopK(topExact, bufCap, s, outWord, false);
+            picked++;
+          }
+        } else {
+          const bucket = pLen >= 4 ? lang.extFour.get(p.slice(0, 4))
+            : pLen === 3 ? lang.extThree.get(p)
+              : pLen === 2 ? lang.extTwo.get(p)
+                : lang.extFirst.get(p);
+          if (!bucket?.length) continue;
+          const canStopEarly = lang.extSorted && !needProbs;
+          let picked = 0;
+          let visitedProb = 0;
+          for (let k = 0; k < bucket.length; k++) {
+            const idx = bucket[k];
+            const prob = lang.extProbs[idx];
+            if (prob <= 0 || shadowed?.has(idx)) continue;
+            if (pLen > 4 && !lang.extKeys[idx].startsWith(p)) continue;
+            const word = lang.extWords[idx];
+            if (punctPrefix && !stripDiacritics(word).toLowerCase().replace(/’/g, "'").startsWith(punctPrefix)) continue;
+            const outWord = applyPrefixCase(word, prefix);
+            if (blocked?.has(word) || blocked?.has(outWord)) continue;
+            const s = langWeight * prob;
+            totalScore += s;
+            visitedProb += prob;
+            if (!lang.extSorted || picked < limit) {
+              if (topExact.length < bufCap || s > topExact[bufCap - 1][0]) {
+                insertTopK(topExact, bufCap, s, outWord, false);
+              }
+              picked++;
+              if (canStopEarly && (picked >= limit || (topExact.length >= bufCap && s <= topExact[bufCap - 1][0]))) break;
+            }
+          }
+          if (needProbs && !punctPrefix && pLen <= 3 && lang.extSorted) {
+            let probSum = (pLen === 1 ? lang.sumFirst.get(p)
+              : pLen === 2 ? lang.sumTwo.get(p)
+                : lang.sumThree.get(p)) ?? 0;
+            if (this.adjustedExt.length) {
+              for (let a = 0; a < this.adjustedExt.length; a++) {
+                const adj = this.adjustedExt[a];
+                if (adj.langId === lang.id && adj.key.startsWith(p)) probSum -= adj.prob;
+              }
+            }
+            if (probSum > visitedProb) totalScore += langWeight * (probSum - visitedProb);
+          }
+        }
+      }
+    }
+
+    const scored = [...topExact, ...topTypo];
     scored.sort((a, b) => b[0] - a[0]);
-    // Assemble the strip with the typo cap: score order, but at most
-    // TYPO_SLOTS one-edit entries. Capped entries queue up and return
-    // when exact candidates cannot fill the strip (a fully mistyped
-    // word has nothing else), slightly out of score order by design.
     const out = [];
     const seen = new Set();
     const capped = [];
@@ -1182,11 +1490,6 @@ export class Predictor {
       out.push(item);
     }
 
-    // Verbatim guarantee: the literal typed word takes the last slot
-    // when it did not earn one, so an out-of-vocabulary word is always
-    // acceptable as typed. Deliberately exempt from the block list: it
-    // echoes what the user just typed rather than proposing anything,
-    // and a blocked word would otherwise become hard to type at all.
     const typed = prefix.toLowerCase();
     const hasVerbatim = prefix === typed
       ? out.some((c) => c.word.toLowerCase() === typed)
@@ -1198,7 +1501,15 @@ export class Predictor {
     return out;
   }
 
+  // Top suggestions with raw scores and normalized candidate posterior
+  // probabilities (`{ word, score, prob, typo, verbatim }`), sharing the
+  // exact pipeline of predict() while exposing confidence margins for
+  // standalone autocorrect and inline completion hosts.
+  predictWithScores(prefix, limit = 5, context = {}) {
+    return this._scoreCandidates(prefix, limit, context, true);
+  }
+
   predict(prefix, limit = 5, context = {}) {
-    return this.predictWithScores(prefix, limit, context).map((c) => c.word);
+    return this._scoreCandidates(prefix, limit, context, false).map((c) => c.word);
   }
 }

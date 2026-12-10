@@ -110,9 +110,16 @@ for (const [word, count] of [...WORDS_EN, ...WORDS_CS]) {
   if (!cur || cur.count < count) known.set(k, { word, count });
 }
 const knownKeys = [...known.keys()];
-const knownVocab = new Set(knownKeys);
-for (const [word] of [...WORDS_EXT_EN, ...WORDS_EXT_CS]) {
-  knownVocab.add(matchKey(word));
+let knownExtVocab = null;
+function isKnownVocabKey(k) {
+  if (known.has(k)) return true;
+  if (!knownExtVocab) {
+    knownExtVocab = new Set();
+    for (const list of [WORDS_EXT_EN, WORDS_EXT_CS]) {
+      for (let i = 0; i < list.length; i++) knownExtVocab.add(matchKey(list[i][0]));
+    }
+  }
+  return knownExtVocab.has(k);
 }
 
 // Does this learned word look like a typo of a real one? A word the
@@ -121,7 +128,7 @@ for (const [word] of [...WORDS_EXT_EN, ...WORDS_EXT_CS]) {
 // meant to be, or null.
 function suspectOf(word) {
   const k = matchKey(word);
-  if (k.length < SUSPECT_MIN_LEN || knownVocab.has(k)) return null;
+  if (k.length < SUSPECT_MIN_LEN || isKnownVocabKey(k)) return null;
   let best = null;
   let bestCount = 0;
   for (const cand of knownKeys) {
