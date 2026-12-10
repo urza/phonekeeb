@@ -2,45 +2,35 @@
 """Build bigrams-en.js / bigrams-cs.js from an OPUS OpenSubtitles dump.
 
 Usage:
-  python3 tools/build-ngrams.py en os_en.txt.gz words-en.js bigrams-en.js
-  python3 tools/build-ngrams.py cs os_cs.txt.gz words-cs.js bigrams-cs.js
+  # Wide core+ext mode (shipped Stage 3 tier):
+  python3 tools/build-ngrams.py en os_en.txt.gz words-en.js bigrams-en.js --ext words-ext-en.js
+  python3 tools/build-ngrams.py cs os_cs.txt.gz words-cs.js bigrams-cs.js --ext words-ext-cs.js
+
+  # Legacy core-only mode:
+  python3 tools/build-ngrams.py en os_en.txt.gz words-en.js bigrams-en.js [TOP_SUCCESSORS [MIN_PAIR]]
 
 Input: the same monolingual OpenSubtitles v2018 dump as
-tools/build-wordlists.py (see its docstring for URLs). A
-range-truncated download (first ~80 MB) is fine and is what the
-measured tables in word-prediction-research.md came from.
+tools/build-wordlists.py (see its docstring for URLs).
 Attribution: https://www.opensubtitles.org
 
-Output (v3, the smoothed scored-prediction format): per head one
-compact string, "T|g succ|c succ|c ...", where T, g and c are
-log-quantized (code = round(ln(value) * QUANT_K); decode
-exp(code/QUANT_K)). T is the head's total adjacency count BEFORE the
-cap and floor, so c/T approximates the true conditional probability.
-c is the absolute-discounted count (c - D), and g is the head's
-backoff weight gamma: the probability mass the discount and the
-dropped tail leave for words this list does not hold. The predictor
-multiplies the lower level by gamma instead of a flat constant, which
-is the one thing our tables lacked against KenLM (czech-lm-research.md,
-"Result 3"). The five-chip strip needs no more precision than the ~13%
-quantization step. Heads stay in vocabulary frequency order (the
-predictor's first-wins key-collision rule depends on it).
+Output (v3 format with q_min upper bound): per head one compact string,
+"T|g|q succ|c succ|c ...", where T, g, q and c are log-quantized
+(code = round(ln(value) * QUANT_K); decode exp(code / QUANT_K)):
+- T: total adjacency count of the head before cap and floor.
+- g: absolute-discount backoff weight gamma = (D * kept + dropped) / T.
+- q: discounted count upper bound (max_dropped - D) for unseen successors,
+  decoded by Prediction as qMin = exp(q / QUANT_K) / T so backed-off
+  unigram giants cannot leapfrog observed successors.
+- c: absolute-discounted pair count (c - D).
 
-Rules:
-- Tokenization is imported from build-wordlists.py, so the two files
-  can never drift apart. The shared tools/textnorm.py extraction is
-  planned with the personalization work.
-- A pair counts only when both words are vocabulary entries and the
-  tokens are adjacent. An out-of-vocabulary or junk token between two
-  words breaks adjacency; so does clause-ending punctuation (.!?…)
-  after the first word ("no. you go" must not teach "no -> you").
-- A pair needs MIN_PAIR occurrences; below that a rare head's list
-  fills with one-off noise.
-- TOP_SUCCESSORS caps each head's list. The scored predictor scans
-  candidates by prefix and looks their counts up here, so the cap
-  bounds file size, not the candidate set; a miss backs off to the
-  unigram probability (stupid backoff).
+With --ext words-ext-<lang>.js, pairs are counted across the top
+WIDE_TARGETS[lang] vocabulary words (30k EN, 50k CS) and emitted for
+core heads (top 48 successors, pair >= 20 core / >= 12 ext target) plus
+high-count extension heads in the top WIDE_HEADS[lang] words (15k EN,
+25k CS; head total >= 100, top 8 successors, pair >= 25). Lookup at
+runtime inspects only the <= 48 successors of prev with zero scan of
+the 400k extension tail.
 """
-import gzip
 import importlib.util
 import json
 import math
@@ -53,20 +43,23 @@ spec = importlib.util.spec_from_file_location(
 bw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bw)
 
-TOP_SUCCESSORS = 12
-MIN_PAIR = 4
+TOP_SUCCESSORS = 48
+MIN_PAIR = 20
+MIN_CORE_EXT_PAIR = 12
+EXT_TOP_SUCCESSORS = 8
+EXT_MIN_PAIR = 25
+EXT_MIN_HEAD_TOTAL = 100
+WIDE_HEADS = {'en': 15000, 'cs': 25000}
+WIDE_TARGETS = {'en': 30000, 'cs': 50000}
+
 QUANT_K = 8  # log-quantization scale; decode = exp(code / QUANT_K)
-GAMMA_FLOOR = 1e-3  # a head whose successors leave no mass at all still
-#   needs a positive gamma: the runtime takes its log-quantized code,
-#   and an unseen word must stay reachable behind the verbatim chip.
+GAMMA_FLOOR = 1e-3
 CLAUSE_END = set('.!?…')
-# Every HOLDOUT_MODth line (0-based) is the eval slice of
-# tools/eval-prediction.mjs (keep in sync). Training must never see it.
-HOLDOUT_MOD = 100
+HOLDOUT_MOD = 100  # keep in sync with build-trigrams.py / eval-prediction.mjs
 
 DEMO_HEADS = {
-    'en': ['how', 'what', 'thank', 'good', 'see', 'are'],
-    'cs': ['jak', 'dobrý', 'děkuji', 'co'],
+    'en': ['how', 'what', 'thank', 'good', 'see', 'an'],
+    'cs': ['jak', 'dobrý', 'dobré', 'děkuji', 'poslat', 'co'],
 }
 
 
@@ -76,10 +69,7 @@ def quant(count):
 
 def discount(counts):
     """Absolute discount D from count-of-counts (Ney's estimate):
-    D = n1 / (n1 + 2 * n2) over the FULL, unfiltered pair counts, where
-    n1 and n2 are the pairs seen exactly once and exactly twice. The
-    singletons are the corpus telling us how much of each context's mass
-    belongs to pairs it has not shown yet."""
+    D = n1 / (n1 + 2 * n2) over unfiltered pair counts."""
     n1 = n2 = 0
     for c in counts:
         if c == 1:
@@ -89,14 +79,24 @@ def discount(counts):
     return n1 / (n1 + 2 * n2) if n1 else 0.0
 
 
-def count_pairs(dump_path, vocab):
+def read_word_list(js_path):
+    text = Path(js_path).read_text(encoding='utf-8')
+    start = text.index('[', text.index('JSON.parse'))
+    return [w for w, _ in json.loads(text[start:text.rindex(']') + 1])]
+
+
+def count_pairs_indexed(dump_path, w2i, max_head_idx):
+    """Count integer-packed (prev_idx << 16 | tok_idx) pairs and full head
+    totals over the vocabulary map w2i, skipping holdout lines."""
+    assert len(w2i) <= 0x10000, f"w2i size {len(w2i)} exceeds 16-bit target packing"
+    totals = [0] * len(w2i)
     pairs = Counter()
     lines = 0
     with bw.open_dump(dump_path) as f:
         for idx, line in enumerate(f):
             lines += 1
             if idx % HOLDOUT_MOD == 0:
-                continue  # held out for the eval harness
+                continue
             line = line.lower()
             if '’' in line:
                 line = line.replace('’', "'")
@@ -104,71 +104,116 @@ def count_pairs(dump_path, vocab):
                 line = bw.ASS_TAGS.sub(' ', line)
             if "'" in line:
                 line = bw.TAIL_JOIN.sub(r"'\1", line)
-            prev = None
+            prev = -1
             for wt in line.split():
                 if bw.JUNK.search(wt):
-                    prev = None
+                    prev = -1
                     continue
                 tok = wt.strip(bw.EDGE_PUNCT)
-                if tok not in vocab:
-                    prev = None
+                ti = w2i.get(tok, -1)
+                if ti < 0:
+                    prev = -1
                     continue
-                if prev is not None:
-                    pairs[(prev, tok)] += 1
+                if 0 <= prev < max_head_idx:
+                    totals[prev] += 1
+                    pairs[(prev << 16) | ti] += 1
                 trail = wt[len(wt.rstrip(bw.EDGE_PUNCT)):]
-                prev = None if any(c in CLAUSE_END for c in trail) else tok
-    return pairs, lines
+                prev = -1 if any(c in CLAUSE_END for c in trail) else ti
+    return pairs, totals, lines
 
 
 def main():
-    lang, dump_path, words_path, out_path = sys.argv[1:5]
-    # Optional sweep overrides: ... out.js [TOP_SUCCESSORS [MIN_PAIR]].
-    # The shipped tier is recorded in word-prediction-research.md.
-    global TOP_SUCCESSORS, MIN_PAIR
-    if len(sys.argv) > 5:
-        TOP_SUCCESSORS = int(sys.argv[5])
-    if len(sys.argv) > 6:
-        MIN_PAIR = int(sys.argv[6])
-    words = list(bw.read_old_words(words_path))  # frequency order
-    vocab = set(words)
-    pairs, lines = count_pairs(dump_path, vocab)
+    args = sys.argv[1:]
+    ext_path = None
+    if '--ext' in args:
+        i = args.index('--ext')
+        ext_path = args[i + 1]
+        args = args[:i] + args[i + 2:]
 
-    totals = Counter()
-    by_head = {}
-    for (h, w), c in pairs.items():
-        totals[h] += c  # total before cap and floor: the P denominator
-        if c >= MIN_PAIR:
-            by_head.setdefault(h, []).append((-c, w))
+    lang, dump_path, words_path, out_path = args[:4]
+    core_cap = TOP_SUCCESSORS if ext_path else 32
+    core_floor = MIN_PAIR
+    if len(args) > 4:
+        core_cap = int(args[4])
+    if len(args) > 5:
+        core_floor = int(args[5])
+
+    core_words = read_word_list(words_path)
+    n_core = len(core_words)
+    words = list(core_words)
+    seen = set(words)
+    if ext_path:
+        max_tgt = WIDE_TARGETS.get(lang, 30000)
+        for w in read_word_list(ext_path):
+            if len(words) >= max_tgt:
+                break
+            if w not in seen:
+                seen.add(w)
+                words.append(w)
+        max_head = min(WIDE_HEADS.get(lang, 15000), len(words))
+    else:
+        max_head = n_core
+
+    w2i = {w: idx for idx, w in enumerate(words)}
+    pairs, totals, lines = count_pairs_indexed(dump_path, w2i, max_head)
     d = discount(pairs.values())
-    successors = {}
-    for head in words:  # vocabulary frequency order
-        ranked = sorted(by_head.get(head, []))  # count desc, ties alphabetic
-        if ranked:
-            keep = ranked[:TOP_SUCCESSORS]
-            total = totals[head]
-            # Mass conservation: the D taken off each kept successor plus
-            # everything the floor and the cap threw away is exactly what
-            # is left for the words this list does not hold. The kept
-            # discounted probabilities and gamma then sum to 1.
-            dropped = total - sum(-nc for nc, _ in keep)
-            gamma = max((d * len(keep) + dropped) / total, GAMMA_FLOOR)
-            succ = ' '.join(f'{w}|{quant(-nc - d)}' for nc, w in keep)
-            successors[head] = f'{quant(total)}|{quant(gamma)} {succ}'
 
+    by_head = {}
+    max_dropped_by_head = {}
+    for key, c in pairs.items():
+        h = key >> 16
+        w = key & 0xFFFF
+        is_core_h = h < n_core
+        if not is_core_h and totals[h] < EXT_MIN_HEAD_TOTAL:
+            continue
+        fl = (core_floor if w < n_core else MIN_CORE_EXT_PAIR) if is_core_h else EXT_MIN_PAIR
+        if c >= fl:
+            by_head.setdefault(h, []).append((-c, words[w], w))
+        elif c > max_dropped_by_head.get(h, 0):
+            max_dropped_by_head[h] = c
+
+    successors = {}
+    for h in range(max_head):
+        ranked = by_head.get(h)
+        if not ranked:
+            continue
+        ranked.sort()
+        is_core_h = h < n_core
+        cap = core_cap if is_core_h else EXT_TOP_SUCCESSORS
+        keep = ranked[:cap]
+        max_drop = max_dropped_by_head.get(h, 0)
+        if len(ranked) > cap and -ranked[cap][0] > max_drop:
+            max_drop = -ranked[cap][0]
+        if max_drop == 0:
+            fl_min = (min(core_floor, MIN_CORE_EXT_PAIR) if ext_path else core_floor) if is_core_h else EXT_MIN_PAIR
+            max_drop = max(1, fl_min - 1)
+        total = totals[h]
+        dropped = total - sum(-nc for nc, _, _ in keep)
+        gamma = max((d * len(keep) + max(0, dropped)) / total, GAMMA_FLOOR)
+        q_min_c = max(0.5, max_drop - d)
+        succ = ' '.join(f'{w_str}|{quant(-nc - d)}' for nc, w_str, _ in keep)
+        successors[words[h]] = f'{quant(total)}|{quant(gamma)}|{quant(q_min_c)} {succ}'
+
+    tier_desc = (
+        f"Top {core_cap} successors on {n_core} core heads (pair >= {core_floor} core / "
+        f">= {MIN_CORE_EXT_PAIR} ext) plus top {EXT_TOP_SUCCESSORS} on active heads in "
+        f"top {max_head} (total >= {EXT_MIN_HEAD_TOTAL}, pair >= {EXT_MIN_PAIR}), "
+        f"targets in top {len(words)}"
+        if ext_path else
+        f"Top {core_cap} successors, pair count >= {core_floor}"
+    )
     header = (
         f"// Generated by tools/build-ngrams.py from the OPUS OpenSubtitles\n"
         f"// v2018 mono dump (attribution: https://www.opensubtitles.org).\n"
-        f"// v3 format, per {lang} head: \"T|g succ|c ...\", T = total\n"
-        f"// adjacency count, g = backoff weight, c = pair count minus the\n"
-        f"// absolute discount D = {d:.4f}; all log-quantized (decode\n"
-        f"// exp(code/{QUANT_K})). Top {TOP_SUCCESSORS} successors,\n"
-        f"// pair count >= {MIN_PAIR}, heads in frequency order.\n"
+        f"// v3 format with q_min, per {lang} head: \"T|g|q succ|c ...\", T = total\n"
+        f"// adjacency count, g = backoff weight, q = max dropped count minus D,\n"
+        f"// c = pair count minus D = {d:.4f}; all log-quantized (decode\n"
+        f"// exp(code/{QUANT_K})). {tier_desc}, heads in frequency order.\n"
     )
     Path(out_path).write_text(header + bw.js_export("BIGRAMS", successors),
                               encoding='utf-8')
 
-    # One '|' per successor plus one in each head token ("T|g").
-    kept = sum(v.count('|') for v in successors.values()) - len(successors)
+    kept = sum(v.count('|') for v in successors.values()) - 2 * len(successors)
     size = Path(out_path).stat().st_size
     print(f"{lang}: {lines} lines, {len(pairs)} distinct pairs, D={d:.4f}; "
           f"{len(successors)} heads, {kept} successors; "

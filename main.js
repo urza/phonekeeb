@@ -68,7 +68,7 @@ let personalDirty = 0;
 // the following word commits (or Clear / pagehide flushes the session).
 // Backspacing or delete-gliding into the word or its trailing separator
 // drops pendingLearn so corrected slips are never learned.
-let pendingLearn = null; // { word, ctx, start, end }
+let pendingLearn = null; // { items, start, end }
 
 function savePersonal() {
   personalDirty = 0;
@@ -77,11 +77,15 @@ function savePersonal() {
 
 function flushPendingLearn(nextWord = null) {
   if (!pendingLearn) return;
-  const { word, ctx } = pendingLearn;
+  const { items } = pendingLearn;
   pendingLearn = null;
   if (!learnEnabled) return;
-  personal.learn(word, nextWord ? { ...ctx, next: nextWord } : ctx);
-  personalDirty++;
+  for (let i = 0; i < items.length; i++) {
+    const { word, ctx } = items[i];
+    const next = i + 1 < items.length ? items[i + 1].word : nextWord;
+    personal.learn(word, next ? { ...ctx, next } : ctx);
+    personalDirty++;
+  }
   if (personalDirty >= 20) savePersonal();
 }
 
@@ -117,14 +121,58 @@ window.addEventListener('pageshow', (e) => {
 // (space, enter, punctuation drags and slots, chip taps) funnels
 // through one rule, while immediate backspaces or delete glides cancel
 // the buffered word before personal.learn() runs.
-function maybeLearnCommittedWord() {
+function maybeLearnCommittedWord(spanWords = 1) {
   if (!learnEnabled) return;
   const before = typedText.slice(0, caret);
+  const canon = (w) => (personal.pinned.has(w) ? w : w.toLowerCase());
+  if (spanWords === 2) {
+    const m2 = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +([\p{L}'’]+(?:-[\p{L}'’]+)*)(?:[^\p{L}'’-]|\. )$/u);
+    if (m2 && m2[1].length <= 24 && m2[2].length <= 24) {
+      const w1 = canon(m2[1]);
+      const w2 = canon(m2[2]);
+      const rest = before.slice(0, m2.index);
+      if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn(w1);
+      const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
+      const prev2Raw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? null;
+      const recent = rest.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8).map(canon) ?? [];
+      const prev = prevRaw ? canon(prevRaw) : null;
+      const prev2 = prev2Raw ? canon(prev2Raw) : null;
+      const atStart = /(?:^|\n)\s*$/.test(rest);
+      pendingLearn = {
+        items: [
+          { word: w1, ctx: { prev, prev2, recent, atStart } },
+          { word: w2, ctx: { prev: w1, prev2: prev, recent: [...recent, w1].slice(-8), atStart: false } },
+        ],
+        start: m2.index,
+        end: before.search(/(?:[^\p{L}'’-]|\. )$/u),
+      };
+      return;
+    }
+    // Mid-text split chip before punctuation ("the cat|, right"): caret stays
+    // before ",", so queue at least the first half whose space was committed.
+    const mMid = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +([\p{L}'’]+(?:-[\p{L}'’]+)*)$/u);
+    if (mMid && mMid[1].length <= 24) {
+      const w1 = canon(mMid[1]);
+      const rest = before.slice(0, mMid.index);
+      if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn(w1);
+      const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
+      const prev2Raw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? null;
+      const recent = rest.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8).map(canon) ?? [];
+      const prev = prevRaw ? canon(prevRaw) : null;
+      const prev2 = prev2Raw ? canon(prev2Raw) : null;
+      const atStart = /(?:^|\n)\s*$/.test(rest);
+      pendingLearn = {
+        items: [{ word: w1, ctx: { prev, prev2, recent, atStart } }],
+        start: mMid.index,
+        end: mMid.index + mMid[1].length,
+      };
+      return;
+    }
+  }
   // Match either one trailing non-word code point (including astral emoji)
   // or the two-character ". " produced by double-tap-center period.
   const m = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*)(?:[^\p{L}'’-]|\. )$/u);
   if (!m || m[1].length > 24) return;
-  const canon = (w) => (personal.pinned.has(w) ? w : w.toLowerCase());
   const word = canon(m[1]);
   const rest = before.slice(0, m.index);
   if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn(word);
@@ -138,8 +186,7 @@ function maybeLearnCommittedWord() {
   const prev2 = prev2Raw ? canon(prev2Raw) : null;
   const atStart = /(?:^|\n)\s*$/.test(rest);
   pendingLearn = {
-    word,
-    ctx: { prev, prev2, recent, atStart },
+    items: [{ word, ctx: { prev, prev2, recent, atStart } }],
     start: m.index,
     end: m.index + m[1].length,
   };
@@ -575,8 +622,10 @@ suggestionsEl.addEventListener('click', (e) => {
   typedText = typedText.slice(0, start) + word + (addSpace ? ' ' : '') + rest;
   caret = start + word.length + (addSpace || rest.startsWith(' ') ? 1 : 0);
   // An accepted chip is a committed word too (the caret sits right
-  // after the word's separator when one exists).
-  maybeLearnCommittedWord();
+  // after the word's separator when one exists). Two-word missing-space
+  // repair chips ("the cat", "jak se") queue both halves as separate
+  // single-word commits so PersonalModel never receives a space token.
+  maybeLearnCommittedWord(word.includes(' ') ? 2 : 1);
   syncCurrentWord();
   renderSuggestions();
   renderOutput();

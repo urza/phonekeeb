@@ -408,4 +408,17 @@ check('constructor scrubs blocked words from bi, tri, and history log',
   !blockedInRaw.uni.has('bad') && blockedInRaw.bi.size === 0 && blockedInRaw.tri.size === 0
     && blockedInRaw.log.length === 1 && blockedInRaw.log[0][0] === 'ok');
 
+// --- Stage 3 Experiment 6: two-word split chips never inject space keys ---
+const splitStore = new PersonalModel(null);
+splitStore.learn('the cat', { atStart: true });
+check('PersonalModel.learn rejects raw two-word string with space',
+  !splitStore.uni.has('the cat') && splitStore.uni.size === 0);
+splitStore.learn('the', { atStart: true });
+splitStore.learn('cat', { prev: 'the', atStart: false });
+check('sequential single-word learn from split chip records clean bigram and passes validation',
+  splitStore.uni.get('the') === 1
+    && splitStore.uni.get('cat') === 1
+    && splitStore.bi.get('the')?.get('cat') === 1
+    && validatePersonalStore(JSON.stringify(splitStore)).bi.get('the')?.get('cat') === 1);
+
 process.exit(failures ? 1 : 0);

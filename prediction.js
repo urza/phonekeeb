@@ -83,6 +83,10 @@ const GAMMA_SCALE = 0.5; // global pessimism applied to every stored
 //   to buy prefix-2. Swept 1.0 / 0.6 / 0.5 / 0.4 on 2026-08-27: 0.5 is
 //   where prefix-2 gains a full point in both languages and no other
 //   row loses one.
+const SAME_PATH = 0.4; // unigram-prior share when blending colliding
+//   folded n-gram heads on plain-ASCII context ("well" vs "we'll",
+//   "muze" vs "může"): w(h) = P_uni(h)^SAME_PATH * P_bi(h|prev2)^(1-SAME_PATH).
+//   Swept 0.0..1.0 on Stage 3 slices: 0.4..0.5 peaks on both EN and CS.
 const TYPO_SLOTS = 2; // strip slots one-edit hypotheses may take when
 //   exact-prefix candidates exist; without the cap, giant words one
 //   edit away (a, all, my for "am") crowd out real completions
@@ -91,11 +95,20 @@ const TYPO_SLOTS = 2; // strip slots one-edit hypotheses may take when
 const EDIT_PENALTY = 0.005; // per-edit multiplier for typo hypotheses
 const QUANT_K = 8; // count codes decode as exp(code / QUANT_K); keep in
 //                    sync with tools/build-ngrams.py
-const LANG_WINDOW = 6; // context words the language posterior reads
-const LANG_DECAY = 0.65; // evidence weight per word further back
+const LANG_WINDOW = 8; // context words the sticky HMM language posterior reads
+const LANG_SWITCH_P = 0.05; // per-word language-switch probability in sticky HMM
+const COGNATE_MARGIN = 1.2; // max log-odds gap treated as an ambiguous cognate when settled
 const LANG_CLAMP = 2.5; // max |log-odds| a single word contributes
-const LANG_FLOOR = 0.05; // no language prior falls below this: a truly
-//                          typed cross-language word must stay reachable
+const LANG_FLOOR = 0.05; // full cross-language floor (3+ letters, or standalone langPosterior())
+const LANG_FLOORS = [0.005, 0.005, 0.02, LANG_FLOOR]; // prefix-length-scaled floor (0, 1, 2, 3+ chars)
+const CS_DIAC_RE = /[áčďéěíňóřšťúůýž]/;
+const EN_APOST_RE = /['’]/;
+const EXT_TYPO_CAP = 60000; // top extension entries indexed in 3-char SymSpell delete map
+const EXT_SYM_BUCKET_CAP = 20; // max ext indices per 3-char SymSpell delete key
+const SPLIT_MIN_P_EN = 2e-6; // minimum unigram P for English missing-space split halves
+const SPLIT_MIN_P_CS = 8e-7; // lower floor for Czech inflections (1 lemma ~ 20 forms)
+const SPLIT_SKIP_SCORE = 2e-5; // skip split search when exact completions already clear this
+const SPLIT_PENALTY = 0.004; // channel penalty on sqrt(P(w1|ctx) * P(w2|w1)) for missing space
 const OOV_P = 1e-7; // stand-in probability for a word a language lacks
 const PERSONAL_WEIGHT = 0.3; // λ: the personal model's share of the score.
 //   The user's own phrases must rank very high (request 2026-08-26);
@@ -765,15 +778,28 @@ export class PersonalModel {
   }
 }
 
-// Is some prefix of key exactly one edit (substitution, or one char
-// missing or extra in p) away from the typed prefix p? Exact prefixes
-// are handled separately, so equality never reaches this.
-function withinOneEditPrefix(key, p) {
+// Is some prefix of key within one edit (substitution, adjacent 2-char
+// swap, missing char, or extra char in p) of the typed prefix p? Exact
+// prefixes are handled separately, so equality never reaches this.
+export function withinOneEditPrefix(key, p, allowSwap = true, minExtraDelLen = 2) {
   const n = p.length;
   if (key.length >= n) {
-    let miss = 0;
-    for (let i = 0; i < n && miss < 2; i++) if (key[i] !== p[i]) miss++;
-    if (miss === 1) return true; // substitution
+    let i = 0;
+    while (i < n && key[i] === p[i]) i++;
+    if (i < n) {
+      let subOk = true;
+      for (let j = i + 1; j < n; j++) {
+        if (key[j] !== p[j]) { subOk = false; break; }
+      }
+      if (subOk) return true; // substitution at i
+      if (allowSwap && i + 1 < n && key[i] === p[i + 1] && key[i + 1] === p[i]) {
+        let swapOk = true;
+        for (let j = i + 2; j < n; j++) {
+          if (key[j] !== p[j]) { swapOk = false; break; }
+        }
+        if (swapOk) return true; // adjacent swap at (i, i + 1)
+      }
+    }
   }
   if (key.length >= n + 1) {
     let i = 0;
@@ -782,7 +808,7 @@ function withinOneEditPrefix(key, p) {
     for (let j = i; j < n; j++) if (key[j + 1] !== p[j]) { ok = false; break; }
     if (ok) return true;
   }
-  if (key.length >= n - 1) {
+  if (n >= minExtraDelLen && key.length >= n - 1) {
     let i = 0;
     while (i < n - 1 && key[i] === p[i]) i++;
     let ok = true; // p has one extra char at i
@@ -790,6 +816,16 @@ function withinOneEditPrefix(key, p) {
     if (ok) return true;
   }
   return false;
+}
+
+// Default input-method-agnostic typo channel scorer: returns EDIT_PENALTY
+// when candidateKey is within one prefix edit of typedPrefix, else 0.
+// Callers (e.g. an 8pen geometry model or a desktop QWERTY neighbor model)
+// can inject a custom `(candidateKey, typedPrefix, candidateWord) => mult`
+// via `new Predictor(sources, { typoScorer })`.
+export function defaultTypoScorer(candidateKey, typedPrefix) {
+  if (typedPrefix.length < 2) return 0;
+  return withinOneEditPrefix(candidateKey, typedPrefix, true, 3) ? EDIT_PENALTY : 0;
 }
 
 // Decode one packed successor table entry ("T|g succ|c succ|c ...")
@@ -802,20 +838,69 @@ function withinOneEditPrefix(key, p) {
 // token; then gamma falls back to the flat CTX_MISS and the entry
 // scores exactly as it did before smoothing, so a phone still holding
 // a precached v2 table keeps working.
-function decodeSuccessors(packed) {
+function hasSurfaceMark(word) {
+  return stripDiacritics(word) !== word || HAS_IN_WORD_PUNCT.test(word);
+}
+
+function decodeSuccessors(packed, head = '', uniByWord = null) {
   const parts = packed.split(' ');
   const cut0 = parts[0].indexOf('|');
-  const head = cut0 < 0 ? parts[0] : parts[0].slice(0, cut0);
-  const total = Math.exp(Number(head) / QUANT_K);
-  const gamma = cut0 < 0 ? CTX_MISS
-    : GAMMA_SCALE * Math.min(1, Math.exp(Number(parts[0].slice(cut0 + 1)) / QUANT_K));
+  const cut1 = cut0 < 0 ? -1 : parts[0].indexOf('|', cut0 + 1);
+  const headCode = cut0 < 0 ? parts[0] : parts[0].slice(0, cut0);
+  const total = Math.exp(Number(headCode) / QUANT_K);
   const p = new Map();
+  let seenLower = 0;
+  let lastP = 1;
   for (let i = 1; i < parts.length; i++) {
     const cut = parts[i].lastIndexOf('|');
+    const w = parts[i].slice(0, cut);
     const c = Math.exp(Number(parts[i].slice(cut + 1)) / QUANT_K);
-    p.set(parts[i].slice(0, cut), Math.min(1, c / total));
+    lastP = Math.min(1, c / total);
+    p.set(w, lastP);
+    if (uniByWord) seenLower += uniByWord.get(w) ?? 0;
   }
-  return { p, gamma };
+  let gamma = CTX_MISS;
+  if (cut0 >= 0) {
+    const gStr = cut1 < 0 ? parts[0].slice(cut0 + 1) : parts[0].slice(cut0 + 1, cut1);
+    const rawGamma = Math.min(1, Math.exp(Number(gStr) / QUANT_K));
+    const unseenMass = uniByWord ? Math.max(0.05, 1 - seenLower) : 1;
+    gamma = GAMMA_SCALE * (rawGamma / unseenMass);
+  }
+  const qMin = cut1 >= 0
+    ? Math.min(1, Math.exp(Number(parts[0].slice(cut1 + 1)) / QUANT_K) / total)
+    : lastP;
+  return { head, p, gamma, qMin };
+}
+
+function blendEntries(entries, weights, lowerProbFn) {
+  let wSum = 0;
+  for (let i = 0; i < weights.length; i++) wSum += weights[i];
+  if (wSum <= 0) return entries[0];
+  let gamma = 0;
+  let qMin = 0;
+  const normW = new Float64Array(entries.length);
+  const p = new Map();
+  for (let i = 0; i < entries.length; i++) {
+    const w = weights[i] / wSum;
+    normW[i] = w;
+    gamma += w * entries[i].gamma;
+    qMin += w * (entries[i].qMin ?? 1);
+    for (const succ of entries[i].p.keys()) {
+      if (!p.has(succ)) p.set(succ, 0);
+    }
+  }
+  for (const succ of p.keys()) {
+    let prob = 0;
+    let missGamma = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const hit = entries[i].p.get(succ);
+      if (hit !== undefined) prob += normW[i] * hit;
+      else missGamma += normW[i] * entries[i].gamma;
+    }
+    if (missGamma > 0) prob += missGamma * lowerProbFn(succ);
+    p.set(succ, prob);
+  }
+  return { head: entries[0].head, p, gamma, qMin };
 }
 
 const EXT_BUCKET_CAP = 64; // max entries needed in 1- and 2-letter buckets
@@ -857,21 +942,42 @@ export class Predictor {
   // trigrams use the packed string formats of tools/build-ngrams.py
   // and tools/build-trigrams.py; both optional (trigrams usually
   // arrive later via setTrigrams, lazy-loaded).
-  constructor(sources) {
+  constructor(sources, options = {}) {
+    this.samePath = options.samePath ?? SAME_PATH;
+    this.useQMin = options.useQMin ?? true;
+    this.allowSwap = options.allowSwap ?? true;
+    this.minTypoLen = options.minTypoLen ?? 2;
+    this.minExtraDelLen = options.minExtraDelLen ?? 3;
+    this.typoScorer = options.typoScorer ?? null;
+    this.extTypoCap = options.extTypoCap ?? EXT_TYPO_CAP;
+    this.extTypoMinLen = options.extTypoMinLen ?? 4;
+    this.extTypoKeepFirst = options.extTypoKeepFirst ?? true;
+    this.allowSplit = options.allowSplit ?? true;
+    this.splitPenalty = options.splitPenalty ?? SPLIT_PENALTY;
     this.langs = [];
     this.accentedCs = new Map(); // folded key -> max P among accented Czech words
     const coreByWord = new Map(); // one entry per core display word across languages
     for (const { id, words, bigrams = {}, trigrams = null } of sources) {
+      const splitMinP = id === 'cs' ? SPLIT_MIN_P_CS : SPLIT_MIN_P_EN;
       // The core list's count sum is the probability denominator for
       // both tiers: ext counts arrive rescaled to this scale.
       const sum = words.reduce((a, [, c]) => a + c, 0);
       const uniByKey = new Map(); // best P per match key, language evidence
+      const uniByWord = new Map(); // exact surface word -> P, for head disambiguation
+      const splitByKey = new Map(); // match key -> [[word, p], ...] for 2-word split repair
       for (const [word, count] of words) {
         const p = count / sum;
+        const wordLow = word.toLowerCase();
         const stripped = stripDiacritics(word);
         const low = stripped.toLowerCase();
         const key = HAS_IN_WORD_PUNCT.test(low) ? low.replace(STRIP_IN_WORD_PUNCT, '') : low;
         if (!uniByKey.has(key)) uniByKey.set(key, p); // frequency order: first is max
+        uniByWord.set(wordLow, p);
+        if (key.length >= 2 && key.length <= 16 && p >= splitMinP) {
+          let sk = splitByKey.get(key);
+          if (!sk) splitByKey.set(key, (sk = []));
+          if (sk.length < 2) sk.push([word, wordLow, p]);
+        }
         if (id === 'cs' && stripped !== word) {
           const prev = this.accentedCs.get(key) ?? 0;
           if (p > prev) this.accentedCs.set(key, p);
@@ -880,21 +986,31 @@ export class Predictor {
         if (!e) coreByWord.set(word, (e = { word, key, p: {} }));
         e.p[id] = p;
       }
-      // Successors as conditional probabilities, indexed by the head's
-      // match key so a gesture-typed "dekuji" finds "děkuji". When two
-      // heads share a key ("hell", "he'll"), the more frequent wins:
-      // build-ngrams.py emits heads in frequency order.
-      const heads = new Map();
+      // Index bigram heads by exact lowercase surface string (headsExact)
+      // plus a multi-entry folded map (headsFolded) so colliding heads such as
+      // "we'll"/"well", "its"/"it's", "dobré"/"dobře", and "ze"/"že" are kept.
+      const headsExact = new Map();
+      const headsFolded = new Map();
       for (const [head, packed] of Object.entries(bigrams)) {
+        const entry = decodeSuccessors(packed, head, uniByWord);
+        headsExact.set(head, entry);
         const k = matchKey(head);
-        if (!heads.has(k)) heads.set(k, decodeSuccessors(packed));
+        const prevEntry = headsFolded.get(k);
+        if (!prevEntry) headsFolded.set(k, entry);
+        else if (Array.isArray(prevEntry)) prevEntry.push(entry);
+        else headsFolded.set(k, [prevEntry, entry]);
       }
       const lang = {
         id,
         sum,
         uniByKey,
-        heads,
-        heads2: new Map(),
+        uniByWord,
+        splitByKey,
+        headsExact,
+        headsFolded,
+        heads2Exact: new Map(),
+        heads2Folded: new Map(),
+        extSymDel: new Map(), // 3-char delete of key[0..3] -> top ext indices
         // Compact columnar storage for single-language unigram-only ext words,
         // avoiding hundreds of thousands of { word, key, p, ext } heap objects.
         extWords: [],
@@ -933,6 +1049,7 @@ export class Predictor {
     this.personalEntries = [];
     this.personalExtEntries = [];
     this.personalExactExtEntries = [];
+    this.personalScoredWords = new Set();
     this.shadowedExt = new Map(); // lang.id -> Set of shadowed ext indices
     this.shadowedShared = new Set(); // sharedExtByWord keys shadowed by personalEntries
     this.adjustedExt = []; // [{ langId, key, prob }] for exact totalScore accounting
@@ -999,9 +1116,14 @@ export class Predictor {
     const lang = this.langs.find((l) => l.id === id);
     if (!lang) return;
     for (const [ctx, packed] of Object.entries(trigrams)) {
+      const entry = decodeSuccessors(packed, ctx);
+      lang.heads2Exact.set(ctx, entry);
       const cut = ctx.indexOf(' ');
       const k = `${matchKey(ctx.slice(0, cut))} ${matchKey(ctx.slice(cut + 1))}`;
-      if (!lang.heads2.has(k)) lang.heads2.set(k, decodeSuccessors(packed));
+      const prevEntry = lang.heads2Folded.get(k);
+      if (!prevEntry) lang.heads2Folded.set(k, entry);
+      else if (Array.isArray(prevEntry)) prevEntry.push(entry);
+      else lang.heads2Folded.set(k, [prevEntry, entry]);
     }
   }
 
@@ -1013,14 +1135,22 @@ export class Predictor {
   addWords(id, words) {
     const lang = this.langs.find((l) => l.id === id);
     if (!lang) return;
+    const splitMinP = id === 'cs' ? SPLIT_MIN_P_CS : SPLIT_MIN_P_EN;
     const otherLangs = this.langs.filter((l) => l !== lang);
     for (let wIdx = 0; wIdx < words.length; wIdx++) {
       const [word, count] = words[wIdx];
       const p = count / lang.sum;
+      const wordLow = word.toLowerCase();
       const stripped = stripDiacritics(word);
       const low = stripped.toLowerCase();
       const key = HAS_IN_WORD_PUNCT.test(low) ? low.replace(STRIP_IN_WORD_PUNCT, '') : low;
       if (!lang.uniByKey.has(key)) lang.uniByKey.set(key, p);
+      if (lang.headsExact.has(wordLow)) lang.uniByWord.set(wordLow, p);
+      if (key.length >= 2 && p >= splitMinP) {
+        let sk = lang.splitByKey.get(key);
+        if (!sk) lang.splitByKey.set(key, (sk = []));
+        if (sk.length < 2) sk.push([word, wordLow, p]);
+      }
       if (id === 'cs' && stripped !== word) {
         const prev = this.accentedCs.get(key) ?? 0;
         if (p > prev) this.accentedCs.set(key, p);
@@ -1088,7 +1218,22 @@ export class Predictor {
         if (key.length === 3) pushBucket(lang.extThree, lang.sumThree, key, idx, p);
         else pushCappedBucket(lang.extThree, lang.sumThree, key.slice(0, 3), idx, p, lang.extSorted);
       }
-      if (key.length >= 4) pushBucket(lang.extFour, lang.sumFour, key.slice(0, 4), idx, p);
+      if (key.length >= 4) {
+        pushBucket(lang.extFour, lang.sumFour, key.slice(0, 4), idx, p);
+        // SymSpell 4->3 single-character delete index for O(1) typo lookup
+        // when the 1-edit slip lands inside the first 4 characters.
+        if (idx < this.extTypoCap) {
+          const d0 = key.slice(1, 4);
+          const d1 = key[0] + key.slice(2, 4);
+          const d2 = key.slice(0, 2) + key[3];
+          const d3 = key.slice(0, 3);
+          for (const dk of [d0, d1, d2, d3]) {
+            let sb = lang.extSymDel.get(dk);
+            if (!sb) lang.extSymDel.set(dk, (sb = []));
+            if (sb.length < EXT_SYM_BUCKET_CAP && sb[sb.length - 1] !== idx) sb.push(idx);
+          }
+        }
+      }
     }
     // Words the personal model enrolled may now be known: rebuild its
     // candidate entries so the scan never holds a word twice.
@@ -1098,7 +1243,77 @@ export class Predictor {
   // Drop all trigram tables (the data-saving toggle): predictions
   // back off to bigrams immediately.
   clearTrigrams() {
-    for (const lang of this.langs) lang.heads2 = new Map();
+    for (const lang of this.langs) {
+      lang.heads2Exact = new Map();
+      lang.heads2Folded = new Map();
+    }
+  }
+
+  wordProbInLang(lang, word) {
+    const u = lang.uniByWord.get(word);
+    if (u !== undefined) return u;
+    const sh = this.sharedExtByWord.get(word)?.p[lang.id];
+    if (sh !== undefined) return sh;
+    const idx = this.findLangExtIdx(lang, word, matchKey(word));
+    return idx >= 0 ? lang.extProbs[idx] : 0;
+  }
+
+  resolveBigram(lang, prevLow, prevKey, prevMarked, prev2Bi) {
+    if (!prevKey) return undefined;
+    if (prevMarked) return lang.headsExact.get(prevLow);
+    const found = lang.headsFolded.get(prevKey);
+    if (!found || !Array.isArray(found)) return found;
+    const alpha = this.samePath;
+    const weights = new Float64Array(found.length);
+    for (let i = 0; i < found.length; i++) {
+      const h = found[i].head;
+      const u = lang.uniByWord.get(h) ?? OOV_P;
+      weights[i] = prev2Bi
+        ? (u ** alpha) * ((prev2Bi.p.get(h) ?? (prev2Bi.gamma * u)) ** (1 - alpha))
+        : u;
+    }
+    return blendEntries(found, weights, (succ) => this.wordProbInLang(lang, succ));
+  }
+
+  resolveTrigram(lang, prev2Low, prev2Key, prev2Marked, prevLow, prevKey, prevMarked, bi, biKnown) {
+    if (!prev2Key || !prevKey) return undefined;
+    if (prev2Marked && prevMarked) {
+      return lang.heads2Exact.get(`${prev2Low} ${prevLow}`);
+    }
+    const found = lang.heads2Folded.get(`${prev2Key} ${prevKey}`);
+    if (!found) return undefined;
+    const matchesMarks = (entry) => {
+      const cut = entry.head.indexOf(' ');
+      const w1 = entry.head.slice(0, cut);
+      const w2 = entry.head.slice(cut + 1);
+      if (prev2Marked && w1 !== prev2Low) return false;
+      if (prevMarked && w2 !== prevLow) return false;
+      return true;
+    };
+    if (!Array.isArray(found)) return matchesMarks(found) ? found : undefined;
+    const kept = [];
+    for (let i = 0; i < found.length; i++) {
+      if (matchesMarks(found[i])) kept.push(found[i]);
+    }
+    if (!kept.length) return undefined;
+    if (kept.length === 1) return kept[0];
+    const alpha = this.samePath;
+    const weights = new Float64Array(kept.length);
+    for (let i = 0; i < kept.length; i++) {
+      const cut = kept[i].head.indexOf(' ');
+      const w1 = kept[i].head.slice(0, cut);
+      const w2 = kept[i].head.slice(cut + 1);
+      const u1 = lang.uniByWord.get(w1) ?? OOV_P;
+      const u2 = lang.uniByWord.get(w2) ?? OOV_P;
+      const w1Bi = lang.headsExact.get(w1);
+      const p12 = w1Bi ? (w1Bi.p.get(w2) ?? (w1Bi.gamma * u2)) : u2;
+      weights[i] = u1 * ((u2 ** alpha) * (p12 ** (1 - alpha)));
+    }
+    const lowerFn = (succ) => {
+      const u = this.wordProbInLang(lang, succ);
+      return bi ? (bi.p.get(succ) ?? (bi.gamma * u)) : (biKnown ? CTX_MISS : 1) * u;
+    };
+    return blendEntries(kept, weights, lowerFn);
   }
 
   maxStaticProb(lw) {
@@ -1178,6 +1393,7 @@ export class Predictor {
       this.personalEntries = [];
       this.personalExtEntries = [];
       this.personalExactExtEntries = [];
+      this.personalScoredWords = new Set();
       this.shadowedExt = new Map();
       this.shadowedShared = new Set();
       this.adjustedExt = [];
@@ -1189,6 +1405,7 @@ export class Predictor {
     this.personalEntries = [];
     this.personalExtEntries = [];
     this.personalExactExtEntries = [];
+    this.personalScoredWords = new Set();
     this.shadowedExt = new Map();
     this.shadowedShared = new Set();
     this.adjustedExt = [];
@@ -1224,6 +1441,7 @@ export class Predictor {
         if (hit.entry.ext) {
           if (hit.langId) markShadowed(hit.langId, hit.idx);
           else this.shadowedShared.add(hit.entry.word);
+          this.personalScoredWords.add(hit.entry.word);
           const cur = extByWord.get(hit.entry.word);
           if (!cur) extByWord.set(hit.entry.word, { entry: hit.entry, maxCount: count });
           else if (count > cur.maxCount) cur.maxCount = count;
@@ -1232,6 +1450,8 @@ export class Predictor {
       }
       if (count < PERSONAL_MIN_COUNT) continue;
       if (word === lw && this.pinnedCase.has(lw)) continue;
+      this.personalScoredWords.add(word);
+      this.personalScoredWords.add(lw);
       this.personalEntries.push({ word, key: matchKey(word), p: {} });
     }
     for (const { entry, maxCount } of extByWord.values()) {
@@ -1240,39 +1460,90 @@ export class Predictor {
     }
   }
 
-  // P(language | recent words), from unigram log-odds of the last few
-  // words, nearest weighted most. Words all languages lack contribute
-  // nothing (their logs cancel); the clamp keeps one word from
-  // deciding alone; the floor keeps every language reachable.
-  langPosterior(recent = []) {
-    const scores = this.langs.map(() => 0);
-    let weight = 1;
-    let used = 0;
-    for (let i = recent.length - 1; i >= 0 && used < LANG_WINDOW; i--) {
-      const key = matchKey(recent[i].toLowerCase());
-      if (!key) continue;
-      used++;
-      const logs = this.langs.map((l) => Math.log(l.uniByKey.get(key) ?? OOV_P));
-      const mean = logs.reduce((a, b) => a + b, 0) / logs.length;
-      for (let j = 0; j < logs.length; j++) {
-        scores[j] += weight * Math.max(-LANG_CLAMP, Math.min(LANG_CLAMP, logs[j] - mean));
-      }
-      weight *= LANG_DECAY;
+  typoMult(candidateKey, typedPrefix, candidateWord) {
+    if (this.typoScorer) {
+      return this.typoScorer(candidateKey, typedPrefix, candidateWord) || 0;
     }
-    const max = Math.max(...scores);
-    const exps = scores.map((s) => Math.exp(s - max));
-    const sum = exps.reduce((a, b) => a + b, 0);
-    const norm = exps.map((e) => e / sum);
-    // Floored languages keep exactly LANG_FLOOR; the rest scale down to
-    // absorb it, so the final prior truly never dips below the floor.
-    const low = norm.map((v) => v < LANG_FLOOR);
-    const lowCount = low.filter(Boolean).length;
-    const highSum = norm.reduce((a, v, j) => a + (low[j] ? 0 : v), 0);
-    const scale = (1 - LANG_FLOOR * lowCount) / highSum;
+    if (typedPrefix.length < this.minTypoLen) return 0;
+    return withinOneEditPrefix(candidateKey, typedPrefix, this.allowSwap, this.minExtraDelLen)
+      ? EDIT_PENALTY
+      : 0;
+  }
+
+  // Sticky K-state HMM language posterior over the recent words, with
+  // surface-mark disambiguation (Czech diacritics vs English apostrophes),
+  // a continuity margin on ambiguous bilingual cognates ("to", "a", "on",
+  // "no", "super"), and a prefix-length-scaled floor when called from
+  // _scoreCandidates (0.005 on 0-1 letters, 0.02 on 2 letters, 0.05 on 3+).
+  langPosterior(recent = [], opts = {}) {
+    const nL = this.langs.length;
+    if (!nL) return {};
+    const pLen = opts.prefixLen;
+    const floor = pLen === undefined ? LANG_FLOOR : LANG_FLOORS[Math.min(3, pLen)];
+
+    const post = new Float64Array(nL);
+    for (let j = 0; j < nL; j++) post[j] = 1 / nL;
+
+    const start = Math.max(0, recent.length - LANG_WINDOW);
+    const sw = nL > 1 ? LANG_SWITCH_P / (nL - 1) : 0;
+    const stay = 1 - LANG_SWITCH_P;
+    const predStep = new Float64Array(nL);
+    const logs = new Float64Array(nL);
+
+    for (let i = start; i < recent.length; i++) {
+      const low = recent[i].toLowerCase();
+      const key = matchKey(low);
+      if (!key) continue;
+      let leadIdx = 0;
+      for (let j = 0; j < nL; j++) {
+        predStep[j] = stay * post[j] + sw * (1 - post[j]);
+        if (post[j] > post[leadIdx]) leadIdx = j;
+      }
+      const settled = post[leadIdx] >= 0.58;
+      const isCs = CS_DIAC_RE.test(low);
+      const isEn = EN_APOST_RE.test(low);
+      let mean = 0;
+      let minLog = Infinity;
+      let maxLog = -Infinity;
+      let sharedCognate = !isCs && !isEn;
+      for (let j = 0; j < nL; j++) {
+        const l = this.langs[j];
+        let pj = l.uniByKey.get(key) ?? OOV_P;
+        if (isCs) pj = l.id === 'cs' ? Math.max(pj, 1e-4) : OOV_P;
+        else if (isEn) pj = l.id === 'en' ? Math.max(pj, 1e-4) : OOV_P;
+        if (pj < 4e-5) sharedCognate = false;
+        const lg = Math.log(pj);
+        logs[j] = lg;
+        mean += lg;
+        if (lg < minLog) minLog = lg;
+        if (lg > maxLog) maxLog = lg;
+      }
+      mean /= nL;
+      if (settled && sharedCognate && (maxLog - minLog) <= COGNATE_MARGIN) {
+        continue;
+      }
+      let normSum = 0;
+      for (let j = 0; j < nL; j++) {
+        const lhood = Math.exp(Math.max(-LANG_CLAMP, Math.min(LANG_CLAMP, logs[j] - mean)));
+        post[j] = predStep[j] * lhood;
+        normSum += post[j];
+      }
+      if (normSum > 0) {
+        for (let j = 0; j < nL; j++) post[j] /= normSum;
+      }
+    }
+
+    let lowCount = 0;
+    let highSum = 0;
+    for (let j = 0; j < nL; j++) {
+      if (post[j] < floor) lowCount++;
+      else highSum += post[j];
+    }
+    const scale = highSum > 0 ? (1 - floor * lowCount) / highSum : 1;
     const prior = {};
-    this.langs.forEach((l, j) => {
-      prior[l.id] = low[j] ? LANG_FLOOR : norm[j] * scale;
-    });
+    for (let j = 0; j < nL; j++) {
+      prior[this.langs[j].id] = post[j] < floor ? floor : post[j] * scale;
+    }
     return prior;
   }
 
@@ -1284,13 +1555,25 @@ export class Predictor {
     if (typeof context === 'string') context = { prev: context, recent: [context] };
     const { prev = '', prev2 = '', recent = [], start = false } = context;
     const p = matchKey(prefix);
-    const prior = this.langPosterior(recent);
-    const prevKey = prev ? matchKey(prev) : '';
-    const succ = this.langs.map((l) => (prevKey ? l.heads.get(prevKey) : undefined));
-    const prev2Key = prev2 ? matchKey(prev2) : '';
-    const ctx2 = prev2Key && prevKey ? `${prev2Key} ${prevKey}` : '';
-    const succ2 = this.langs.map((l) => (ctx2 ? l.heads2.get(ctx2) : undefined));
+    const prior = this.langPosterior(recent, { prefixLen: p.length });
+    const normCtx = (w) => (w ? w.toLowerCase().normalize('NFC').replace(/’/g, "'") : '');
+    const prevLow = normCtx(prev);
+    const prevKey = prevLow ? matchKey(prevLow) : '';
+    const prevMarked = prevLow ? hasSurfaceMark(prevLow) : false;
+    const prev2Low = normCtx(prev2);
+    const prev2Key = prev2Low ? matchKey(prev2Low) : '';
+    const prev2Marked = prev2Low ? hasSurfaceMark(prev2Low) : false;
+    const succ = this.langs.map((l) => {
+      if (!prevKey) return undefined;
+      const prev2Bi = prev2Key ? this.resolveBigram(l, prev2Low, prev2Key, prev2Marked, undefined) : undefined;
+      return this.resolveBigram(l, prevLow, prevKey, prevMarked, prev2Bi);
+    });
     const biKnown = succ.some(Boolean);
+    const succ2 = this.langs.map((l, j) => (
+      prev2Key && prevKey
+        ? this.resolveTrigram(l, prev2Low, prev2Key, prev2Marked, prevLow, prevKey, prevMarked, succ[j], biKnown)
+        : undefined
+    ));
     const triKnown = succ2.some(Boolean);
     this.syncPersonalEntries();
     const pers = this.personal?.total ? this.personal : null;
@@ -1310,10 +1593,14 @@ export class Predictor {
       if (p.length > 1) {
         lists.push([this.coreEntries, 'typo', false]);
         if (this.personalExtEntries.length) lists.push([this.personalExtEntries, 'typo', true]);
+        if (p.length >= this.extTypoMinLen && this.personalExactExtEntries.length) {
+          lists.push([this.personalExactExtEntries, 'typo', true]);
+        }
       }
     } else {
       lists.push([this.coreEntries, 'both', false]);
       if (this.personalExtEntries.length) lists.push([this.personalExtEntries, 'both', true]);
+      if (this.personalExactExtEntries.length) lists.push([this.personalExactExtEntries, 'both', false]);
     }
     if (this.personalEntries.length) lists.push([this.personalEntries, 'both', true]);
 
@@ -1339,8 +1626,9 @@ export class Predictor {
         const exact = keyExact;
         if (exact ? mode === 'typo' : mode === 'exact') continue;
         if (!exact) {
-          if (p.length < 2 || (e.ext && !allowExtTypo) || !withinOneEditPrefix(e.key, p)) continue;
-          mult = EDIT_PENALTY;
+          if (e.ext && !allowExtTypo) continue;
+          mult = this.typoMult(e.key, p, e.word);
+          if (mult <= 0) continue;
         }
         let base = 0;
         for (let j = 0; j < this.langs.length; j++) {
@@ -1348,8 +1636,11 @@ export class Predictor {
           const uni = e.p[this.langs[j].id] ?? 0;
           const bi = succ[j];
           const tri = succ2[j];
-          const biLevel = bi?.p.get(e.word)
-            ?? (bi ? bi.gamma : (biKnown ? CTX_MISS : 1)) * uni;
+          let biBackoff = (bi ? bi.gamma : (biKnown ? CTX_MISS : 1)) * uni;
+          if (this.useQMin && bi && biBackoff > 0) {
+            biBackoff = (bi.qMin * biBackoff) / (bi.qMin + biBackoff);
+          }
+          const biLevel = bi?.p.get(e.word) ?? biBackoff;
           base += lp * (tri?.p.get(e.word)
             ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel);
         }
@@ -1371,13 +1662,85 @@ export class Predictor {
       }
     }
 
-    // Fast columnar extension scan for non-empty prefixes. Because every
-    // remaining entry in lang.extWords belongs to strictly one language,
-    // has zero core n-gram hits, and has zero personal counts (learned/pinned
-    // and blocked ext entries are shadowed above), its exact score is
-    // langWeight * lang.extProbs[idx]. Since buckets stay in descending
-    // probability order, at most `limit` unshadowed entries from each
-    // language can ever enter the top-`limit` strip.
+    // Score any extension-tier successors present in the active bigram or
+    // trigram lists (<= 32..48 items per language) without scanning the 400k
+    // extension tail. Core/shared/personal entries were already scored above.
+    let extCtxWords = null;
+    if (biKnown || triKnown) {
+      for (let j = 0; j < this.langs.length; j++) {
+        const bi = succ[j];
+        if (bi) {
+          for (const w of bi.p.keys()) {
+            if (!this.coreByWord.has(w) && !this.sharedExtByWord.has(w) && !this.personalScoredWords.has(w)) {
+              if (!extCtxWords) extCtxWords = new Set();
+              extCtxWords.add(w);
+            }
+          }
+        }
+        const tri = succ2[j];
+        if (tri) {
+          for (const w of tri.p.keys()) {
+            if (!this.coreByWord.has(w) && !this.sharedExtByWord.has(w) && !this.personalScoredWords.has(w)) {
+              if (!extCtxWords) extCtxWords = new Set();
+              extCtxWords.add(w);
+            }
+          }
+        }
+      }
+      if (extCtxWords) {
+        for (const w of extCtxWords) {
+          const casedWord = this.pinnedCase.get(w) ?? w;
+          const outWord = applyPrefixCase(casedWord, prefix);
+          if (blocked?.has(w) || blocked?.has(casedWord) || blocked?.has(outWord)) continue;
+          const wKey = matchKey(w);
+          const keyExact = !p || wKey.startsWith(p);
+          if (p && keyExact && punctPrefix && !stripDiacritics(casedWord).toLowerCase().replace(/’/g, "'").startsWith(punctPrefix)) {
+            continue;
+          }
+          const exact = keyExact;
+          let mult = 1;
+          if (!exact) {
+            mult = this.typoMult(wKey, p, w);
+            if (mult <= 0) continue;
+          }
+          let base = 0;
+          let backedOffExt = 0;
+          for (let j = 0; j < this.langs.length; j++) {
+            const lang = this.langs[j];
+            const lp = prior[lang.id];
+            const uni = this.wordProbInLang(lang, w);
+            const bi = succ[j];
+            const tri = succ2[j];
+            let biBackoff = (bi ? bi.gamma : (biKnown ? CTX_MISS : 1)) * uni;
+            if (this.useQMin && bi && biBackoff > 0) {
+              biBackoff = (bi.qMin * biBackoff) / (bi.qMin + biBackoff);
+            }
+            const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
+            backedOffExt += lp * triMult * biBackoff;
+            const biLevel = bi?.p.get(w) ?? biBackoff;
+            base += lp * (tri?.p.get(w) ?? (triMult * biLevel));
+          }
+          if (pers) {
+            const lowWord = casedWord.toLowerCase();
+            const persP = pers.prob(casedWord, personalCtx)
+              + (lowWord !== casedWord ? pers.prob(lowWord, personalCtx) : 0);
+            base = (1 - PERSONAL_WEIGHT) * base + PERSONAL_WEIGHT * persP;
+            backedOffExt = (1 - PERSONAL_WEIGHT) * backedOffExt;
+          }
+          const score = mult * base;
+          if (score > 0) {
+            totalScore += (p && exact) ? Math.max(0, score - backedOffExt) : score;
+            const isTypo = mult !== 1;
+            const targetBuf = isTypo ? topTypo : topExact;
+            if (targetBuf.length < bufCap || score > targetBuf[bufCap - 1][0]) {
+              insertTopK(targetBuf, bufCap, score, outWord, isTypo);
+            }
+          }
+        }
+      }
+    }
+
+    // Fast columnar extension scan for non-empty prefixes.
     if (p) {
       const pLen = p.length;
       for (let j = 0; j < this.langs.length; j++) {
@@ -1387,8 +1750,11 @@ export class Predictor {
         const tri = succ2[j];
         const biMult = bi ? bi.gamma : (biKnown ? CTX_MISS : 1);
         const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
-        const langWeight = prior[lang.id] * triMult * biMult * (pers ? (1 - PERSONAL_WEIGHT) : 1);
+        const outerWeight = prior[lang.id] * triMult * (pers ? (1 - PERSONAL_WEIGHT) : 1);
+        const langWeight = outerWeight * biMult;
         if (langWeight <= 0) continue;
+        const useQ = this.useQMin && bi && bi.qMin > 0;
+        const qMin = useQ ? bi.qMin : 0;
 
         const shadowed = this.shadowedExt.get(lang.id) ?? null;
         if (!punctPrefix && pLen <= 4 && lang.extSorted && limit <= EXT_BUCKET_CAP) {
@@ -1415,9 +1781,11 @@ export class Predictor {
             const idx = bucket[k];
             const prob = lang.extProbs[idx];
             if (prob <= 0 || shadowed?.has(idx)) continue;
-            const s = langWeight * prob;
-            if (topExact.length >= bufCap && s <= topExact[bufCap - 1][0]) break;
             const word = lang.extWords[idx];
+            if (extCtxWords?.has(word)) continue;
+            const rawBi = biMult * prob;
+            const s = outerWeight * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
+            if (topExact.length >= bufCap && s <= topExact[bufCap - 1][0]) break;
             const outWord = applyPrefixCase(word, prefix);
             if (blocked?.has(word) || blocked?.has(outWord)) continue;
             insertTopK(topExact, bufCap, s, outWord, false);
@@ -1438,10 +1806,15 @@ export class Predictor {
             if (prob <= 0 || shadowed?.has(idx)) continue;
             if (pLen > 4 && !lang.extKeys[idx].startsWith(p)) continue;
             const word = lang.extWords[idx];
+            if (extCtxWords?.has(word)) {
+              visitedProb += prob;
+              continue;
+            }
             if (punctPrefix && !stripDiacritics(word).toLowerCase().replace(/’/g, "'").startsWith(punctPrefix)) continue;
             const outWord = applyPrefixCase(word, prefix);
             if (blocked?.has(word) || blocked?.has(outWord)) continue;
-            const s = langWeight * prob;
+            const rawBi = biMult * prob;
+            const s = outerWeight * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
             totalScore += s;
             visitedProb += prob;
             if (!lang.extSorted || picked < limit) {
@@ -1464,6 +1837,167 @@ export class Predictor {
             }
             if (probSum > visitedProb) totalScore += langWeight * (probSum - visitedProb);
           }
+        }
+      }
+    }
+
+    // Fast SymSpell 1-delete + 4-prefix extension typo lookup for prefixes of
+    // length >= extTypoMinLen (default 4). Touches only the narrow 4-letter
+    // bucket (for slips at index >= 4 across all ext words) plus four capped
+    // 3-letter delete buckets (<= 20 entries each for slips in indices 0..3)
+    // and shared bilingual ext entries starting with p[0] / p[1].
+    if (this.extTypoCap > 0 && p && p.length >= this.extTypoMinLen) {
+      const pLen = p.length;
+      const shBuckets = [this.sharedExtByFirst.get(p[0])];
+      if (!this.extTypoKeepFirst || pLen >= 2) {
+        const b1 = p[1] !== p[0] ? this.sharedExtByFirst.get(p[1]) : null;
+        if (b1) shBuckets.push(b1);
+      }
+      for (let bIdx = 0; bIdx < shBuckets.length; bIdx++) {
+        const sh = shBuckets[bIdx];
+        if (!sh) continue;
+        for (let i = 0; i < sh.length; i++) {
+          const e = sh[i];
+          if (this.shadowedShared.has(e.word) || e.key.startsWith(p)) continue;
+          if (this.extTypoKeepFirst && e.key[0] !== p[0]
+            && !(e.key.length >= 2 && e.key[0] === p[1] && e.key[1] === p[0])) continue;
+          const casedWord = this.pinnedCase.get(e.word) ?? e.word;
+          const outWord = applyPrefixCase(casedWord, prefix);
+          if (blocked?.has(e.word) || blocked?.has(casedWord) || blocked?.has(outWord)) continue;
+          const mult = this.typoMult(e.key, p, e.word);
+          if (mult <= 0) continue;
+          let base = 0;
+          for (let j = 0; j < this.langs.length; j++) {
+            const lid = this.langs[j].id;
+            const uni = e.p[lid] ?? 0;
+            if (!uni) continue;
+            const bi = succ[j];
+            const tri = succ2[j];
+            let biBackoff = (bi ? bi.gamma : (biKnown ? CTX_MISS : 1)) * uni;
+            if (this.useQMin && bi && biBackoff > 0) biBackoff = (bi.qMin * biBackoff) / (bi.qMin + biBackoff);
+            const biLevel = bi?.p.get(e.word) ?? biBackoff;
+            base += prior[lid] * (tri?.p.get(e.word) ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel);
+          }
+          if (pers) base *= (1 - PERSONAL_WEIGHT);
+          const score = mult * base;
+          if (score > 0) {
+            totalScore += score;
+            if (topTypo.length < bufCap || score > topTypo[bufCap - 1][0]) {
+              insertTopK(topTypo, bufCap, score, outWord, true);
+            }
+          }
+        }
+      }
+
+      const p4 = p.slice(0, 4);
+      const delKeys = [
+        p.slice(0, 3),
+        p.slice(1, 4),
+        p[0] + p.slice(2, 4),
+        p.slice(0, 2) + p[3],
+      ];
+      for (let j = 0; j < this.langs.length; j++) {
+        const lang = this.langs[j];
+        if (!lang.extWords.length) continue;
+        const bi = succ[j];
+        const tri = succ2[j];
+        const biMult = bi ? bi.gamma : (biKnown ? CTX_MISS : 1);
+        const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
+        const outerWeight = prior[lang.id] * triMult * (pers ? (1 - PERSONAL_WEIGHT) : 1);
+        if (outerWeight * biMult <= 0) continue;
+        const useQ = this.useQMin && bi && bi.qMin > 0;
+        const qMin = useQ ? bi.qMin : 0;
+        const shadowed = this.shadowedExt.get(lang.id) ?? null;
+        const seenIdx = new Set();
+
+        const checkExtBucket = (bucket, capIdx) => {
+          if (!bucket) return;
+          for (let k = 0; k < bucket.length; k++) {
+            const idx = bucket[k];
+            if (idx >= capIdx || seenIdx.has(idx)) continue;
+            seenIdx.add(idx);
+            const prob = lang.extProbs[idx];
+            if (prob <= 0 || shadowed?.has(idx)) continue;
+            const rawBi = biMult * prob;
+            const baseS = outerWeight * (useQ ? ((qMin * rawBi) / (qMin + rawBi)) : rawBi);
+            if (topTypo.length >= bufCap && EDIT_PENALTY * baseS <= topTypo[bufCap - 1][0] && !this.typoScorer) {
+              if (lang.extSorted) break;
+              continue;
+            }
+            const eKey = lang.extKeys[idx];
+            if (eKey.startsWith(p)) continue;
+            if (this.extTypoKeepFirst && eKey[0] !== p[0]
+              && !(eKey.length >= 2 && eKey[0] === p[1] && eKey[1] === p[0])) continue;
+            const word = lang.extWords[idx];
+            if (extCtxWords?.has(word)) continue;
+            const outWord = applyPrefixCase(word, prefix);
+            if (blocked?.has(word) || blocked?.has(outWord)) continue;
+            const mult = this.typoMult(eKey, p, word);
+            if (mult <= 0) continue;
+            const s = mult * baseS;
+            totalScore += s;
+            if (topTypo.length < bufCap || s > topTypo[bufCap - 1][0]) {
+              insertTopK(topTypo, bufCap, s, outWord, true);
+            }
+          }
+        };
+
+        if (pLen >= 5) checkExtBucket(lang.extFour.get(p4), lang.extWords.length);
+        for (let d = 0; d < delKeys.length; d++) {
+          checkExtBucket(lang.extSymDel.get(delKeys[d]), this.extTypoCap);
+        }
+      }
+    }
+
+    // Missing-space two-word split repair ("thecat" -> "the cat", "jakse" ->
+    // "jak se", "zeuz" -> "že už") when a prefix of length >= 4 has no strong
+    // single-word completion.
+    if (this.allowSplit && p && p.length >= 4 && p.length <= 18
+      && (topExact.length === 0 || (topExact.length <= 2 && topExact[0][0] < SPLIT_SKIP_SCORE))) {
+      let bestPair = null;
+      let bestPairScore = 0;
+      for (let cut = 2; cut <= p.length - 2; cut++) {
+        const k1 = p.slice(0, cut);
+        const k2 = p.slice(cut);
+        for (let j = 0; j < this.langs.length; j++) {
+          const lang = this.langs[j];
+          const c1 = lang.splitByKey.get(k1);
+          if (!c1) continue;
+          const c2 = lang.splitByKey.get(k2);
+          if (!c2) continue;
+          const lp = prior[lang.id];
+          const bi = succ[j];
+          const tri = succ2[j];
+          const biMult = bi ? bi.gamma : (biKnown ? CTX_MISS : 1);
+          const triMult = tri ? tri.gamma : (triKnown ? CTX_MISS : 1);
+          for (let a = 0; a < c1.length; a++) {
+            const [w1, w1Low, u1] = c1[a];
+            if (blocked?.has(w1)) continue;
+            const b1 = bi?.p.get(w1Low) ?? (biMult * u1);
+            const p1 = tri?.p.get(w1Low) ?? (triMult * b1);
+            const w1Bi = lang.headsExact.get(w1Low);
+            for (let b = 0; b < c2.length; b++) {
+              const [w2, w2Low, u2] = c2[b];
+              if (blocked?.has(w2)) continue;
+              const p2 = w1Bi ? (w1Bi.p.get(w2Low) ?? (w1Bi.gamma * u2)) : (CTX_MISS * u2);
+              const pairScore = lp * this.splitPenalty * Math.sqrt(p1 * p2);
+              if (pairScore > bestPairScore) {
+                bestPairScore = pairScore;
+                bestPair = `${w1} ${w2}`;
+              }
+            }
+          }
+        }
+      }
+      if (bestPair && bestPairScore > 0) {
+        const outPair = applyPrefixCase(bestPair, prefix);
+        if (!blocked?.has(bestPair) && !blocked?.has(outPair)) {
+          const exactWhole = topExact.find(([, w]) => matchKey(w) === p);
+          if (exactWhole) {
+            bestPairScore = Math.min(bestPairScore, exactWhole[0] * 0.5);
+          }
+          totalScore += bestPairScore;
+          insertTopK(topTypo, bufCap, bestPairScore, outPair, true);
         }
       }
     }

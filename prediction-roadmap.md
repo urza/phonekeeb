@@ -24,30 +24,30 @@ makes all of it readable and editable, including a review queue for
 learned typos.
 
 Measured on held-out subtitles (400 MiB corpus prefix), strip of 6,
-core-vocabulary pairs (hit@1 / hit@3), re-run 2026-11-29 after the
-Harper + Hunspell `cs_CZ` spellcheck upgrade, core n-gram regeneration,
-and `75k` EN / `400k` CS extension depth expansion:
+core-vocabulary pairs (hit@1 / hit@3), re-run 2026-11-30 after the
+Stage 3 predictor and typo-repair ablations (dual exact+folded n-gram
+heads, unseen-mass bigram gamma normalization, wide pruned bigrams with
+`q_min` upper bounds, sticky HMM language posterior with prefix-scaled
+floors, adjacent swaps, SymSpell extension typo index, and two-word
+missing-space splits):
 
 | Mode | EN | CS |
 |---|---|---|
-| next-word | 21.1 / 36.9 | 20.0 / 33.6 |
-| 2-letter prefix | 64.2 / 77.3 | 59.9 / 74.7 |
-| corrupted prefix | 36.3 / 51.7 | 32.5 / 46.8 |
+| next-word | 21.2 / 37.0 | 20.2 / 33.8 |
+| 2-letter prefix | 66.2 / 79.7 | 61.6 / 77.3 |
+| corrupted prefix | 40.1 / 56.3 | 35.1 / 50.4 |
 
-Held-out token coverage on the 400 MiB slice now stands at **97.64% EN
-and 94.86% CS** (`OOV 2.36%` EN after blocking tail surname and OCR
-leaks past rank 10000, and `OOV 5.14%` CS, down from `5.54%` at 150k
-while eliminating all 23 top-15k stripped ASCII non-word leaks such as
-`ted`, `ja`, `neni`, `uz`, and `kdyz`). All-token Keystroke Savings
-(`KSS@6`) is **50.96% EN and 40.60% CS** (`+0.35pp` KSS@6 from Czech
-extension depth `150k -> 400k`, 95% bootstrap CI `[+0.19pp, +0.53pp]`),
-while columnar 1/2/3/4-letter extension indexing keeps per-keystroke
-latency at **0.22 ms mean / 1.82 ms max** across 475,000 combined words.
+Held-out token coverage on the 400 MiB slice stands at **97.64% EN and
+94.86% CS** (`OOV 2.36%` EN and `OOV 5.14%` CS). All-token Keystroke
+Savings (`KSS@6`) now reaches **52.02% EN and 42.05% CS** (`+1.07pp` EN
+and `+1.44pp` CS over Stage 2, 95% bootstrap CIs `[+0.85pp, +1.30pp]`
+and `[+1.18pp, +1.72pp]`), while per-keystroke latency stays at
+**0.33 ms mean / 3.26 ms max** across 475,000 combined words.
 
-Prediction game: 8 of 15. Case 7, "I w" to "would", entered at rank 4
-with the 2026-08-27 smoothing; case 16, "listening to playl" to
-"playlists", entered at rank 4 with the 2026-08-30 vocabulary rebuild.
-The LLM that played it live scored 8 of the first 11.
+Prediction game: 8 of 15 (`amazing` rises from rank 6 to rank 5). Case
+7, "I w" to "would", sits at rank 4; case 16, "listening to playl" to
+"playlists", sits at rank 4. The LLM that played it live scored 8 of
+the first 11.
 
 ## The five layers, and which ones we have
 
@@ -58,9 +58,9 @@ gaps are the map.
 
 | Layer | What it does | Our state |
 |---|---|---|
-| 1. Input model | Each input event becomes a distribution over intended letters | **Missing.** We use a generic one-edit string model |
-| 2. Candidate generation | Prefix trie plus edits, plus word-boundary nodes | Prefix scan plus 1 edit. No boundary inference |
-| 3. Context LM | n-gram over committed words | Well developed. The scoring is the weak part |
+| 1. Input model | Each input event becomes a distribution over intended letters | Pluggable `typoScorer` hook shipped; default channel is a generic 1-edit + swap string model (gesture/QWERTY spatial channel open) |
+| 2. Candidate generation | Prefix trie plus edits, plus word-boundary nodes | Prefix scan + 1 edit + SymSpell 60k ext typo index + 2-word missing-space split repair (continuous multi-word stream open) |
+| 3. Context LM | n-gram over committed words | Dual exact+folded heads, wide pruned bigrams (`15k/25k` heads, `30k/50k` targets, cap 48), unseen-mass gamma + `q_min` upper bounds |
 | 4. Personal layer | Counts from the user's own typing, with decay | Learning, decay, editing and a typo queue all shipped. Seeding and tuning open |
 | 5. Neural re-ranker | Small model reorders the n-gram candidates | Measured, not built |
 
@@ -95,27 +95,30 @@ Numbers and method: `czech-lm-research.md`, `word-prediction-research.md`,
 
 ## Directions from here
 
-**1. Fix the completion scorer. Done 2026-08-27, partly.** Built to
-`completion-scorer-plan.md`; measured numbers for every stage, kept or
-reverted, in `word-prediction-research.md`, "Completion scorer
-smoothed". Per-context backoff weights shipped (table format v3, one
-weight per stored head and context, scaled by 0.5 at decode time), the
-bigram cap went 24 to 32 and the trigram cap 4 to 8. Interpolation was
-measured and reverted as a wash. Result: prefix-2 +3.8 / +3.0 EN and
-+2.6 / +3.2 CS, with next-word and typo-2 held. That is about half of
-the estimated gap to KenLM.
+**1. Fix the completion scorer. Completed 2026-11-30.** Built to
+`completion-scorer-plan.md` on 2026-08-27 and finished in the 2026-11-30
+Stage 3 ablations (`word-prediction-research.md`, "Stage 3 predictor and
+typo-repair ablations"). Per-context backoff weights shipped alongside
+bigram unseen-mass normalization (`gamma / max(0.05, 1 - seenLower)`),
+dual exact+folded head indexing (`SAME_PATH = 0.4`), wide pruned bigrams
+(core cap 48, `15k/25k` heads, `30k/50k` targets), and smooth `q_min`
+upper-bound clamping. Kneser-Ney continuation backoff (`P_cont`) was
+measured across `GAMMA_SCALE = 0.25..0.70` and reverted: unlike
+unpruned KenLM, top-32/48 bigram caps push mid-rank completions into
+backoff, where flattening `P_uni` to `~ P_uni^0.73` regressed `prefix-2`
+(`-0.5pp` EN, `-0.3pp` CS), CS `KSS@6` (`-0.13pp`), and `eval-game`
+(`8/15 -> 7/15`). Trigram unseen-mass normalization also regressed
+`next-word` (`-0.2pp`) and was reverted.
 
-What is left of this direction, in order of evidence: the two
-simplifications Stage 1 named (divide the backoff mass by the unigram
-mass of the unseen words, then a continuation distribution as the
-backoff target, stored as a second value and never as a change to
-`words-*.js`), and bigram cap 48, which regresses nothing and buys more
-per byte than cap 32 but needs 701 KiB of first-paint precache against
-the 550 KiB budget.
-
-**2. Close the last game-analysis item.** The language floor still
-ignores prefix length. With one typed letter there is no typing evidence
-yet, and 0.05 times an English giant still beats a small Czech word.
+**2. Close the last game-analysis item. Done 2026-11-30.** Replaced the
+exponential-decay bag-of-words prior with a sticky two-state HMM
+(`LANG_SWITCH_P = 0.05`, window 8), surface diacritic/apostrophe
+evidence, cognate continuity (`COGNATE_MARGIN = 1.2`), and
+prefix-length-scaled `LANG_FLOORS = [0.005, 0.005, 0.02, 0.05]`. One-letter
+English chip intrusion in settled Czech fell from `2.05%` to `0.70%`
+(`-66%`), lifting Czech short-prefix `KSS@6` by `+3.11pp`. Cross-session
+empty-start language memory regressed code-switched starts (`-0.22pp`)
+and was reverted.
 
 **3. Go deeper on personalization.** This is where SwiftKey's reputation
 comes from, and where the user's own typing history becomes a moat. Game
@@ -268,10 +271,14 @@ names, nicknames and coinages. Build 7 first for that overlap, because
 it is cheaper and it shrinks how often 8 has to fire. Everything else
 in 8 is its own axis.
 
-**9. Word-boundary inference.** Typing a phrase without committing
-spaces, then splitting it. Valuable here because space is a gesture.
-Microsoft holds patents on their version, so it needs its own design from
-the general prior art.
+**9. Word-boundary inference. Two-word split shipped 2026-11-30.**
+Single-missing-space repair (`"thecat" -> "the cat"`, `"jakse" -> "jak se"`,
+`"zeuz" -> "že už"`) now runs inside `Predictor` across cuts `2..len-2`
+when a 4 to 18 letter prefix has no strong single-word completion,
+scoring `95.0%` EN and `87.1%` CS hit@1 on fused pairs while committing
+two separate single-word items to `PersonalModel`. Full multi-word
+no-space phrase segmentation remains open and needs its own design from
+general prior art.
 
 ## What to stop revisiting
 

@@ -298,6 +298,41 @@ check('chip click succeeds even when async load finishes between pointerdown and
   await page.locator('#output').textContent() === 'hello ',
   JSON.stringify(await page.locator('#output').textContent()));
 
+// --- Stage 3: two-word split chip ("the cat") & SymSpell ext typo ("playlsit") ---
+await page.click('#clearText');
+await page.click('#forgetTyping');
+await drawStrokes(await strokesForWord('thecat'));
+const splitChips = await page.locator('#suggestions button').allTextContents();
+check('thecat offers two-word split chip "the cat"',
+  splitChips[0] === 'the cat', JSON.stringify(splitChips));
+await page.locator('#suggestions button', { hasText: /^the cat$/ }).click();
+check('tapping "the cat" inserts both words and trailing space',
+  await page.locator('#output').textContent() === 'the cat ',
+  JSON.stringify(await page.locator('#output').textContent()));
+const splitCaret = await page.evaluate(
+  () => document.getElementById('output').firstChild.textContent.length,
+);
+check('caret lands after "the cat "', splitCaret === 8, String(splitCaret));
+await drawStrokes(await strokesForWord('playlsit'));
+const extTypoChips = await page.locator('#suggestions button').allTextContents();
+check('SymSpell ext typo playlsit offers playlist',
+  extTypoChips.includes('playlist'), JSON.stringify(extTypoChips));
+await page.locator('#suggestions button', { hasText: /^playlist$/ }).click();
+check('tapping playlist completes after "the cat "',
+  await page.locator('#output').textContent() === 'the cat playlist ',
+  JSON.stringify(await page.locator('#output').textContent()));
+const splitStore = await page.evaluate(() => {
+  window.dispatchEvent(new Event('pagehide'));
+  return JSON.parse(localStorage.getItem('phonekeeb.personal') || '{}');
+});
+check('two-word split chip learns single words and "the -> cat" bigram without space keys',
+  splitStore.uni?.the >= 1
+    && splitStore.uni?.cat >= 1
+    && splitStore.bi?.the?.cat >= 1
+    && !Object.keys(splitStore.uni || {}).some((k) => k.includes(' '))
+    && !Object.keys(splitStore.bi || {}).some((k) => k.includes(' ')),
+  JSON.stringify({ uni: splitStore.uni, bi: splitStore.bi }));
+
 // --- Bug 11: trigram load failure surfaces in #hud -------------------
 const failCtx = await browser.newContext({ viewport: { width: 420, height: 800 } });
 const failPage = await failCtx.newPage();
