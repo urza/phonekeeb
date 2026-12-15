@@ -334,7 +334,7 @@ def main():
     if args.cap:
         import re
         words = set()
-        for path in ("words-cs.js", "words-ext-cs.js", "words-en.js"):
+        for path in ("engine/data/words-cs.js", "engine/data/words-ext-cs.js", "engine/data/words-en.js"):
             try:
                 src = open(path, encoding="utf-8").read()
             except FileNotFoundError:

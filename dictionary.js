@@ -8,27 +8,24 @@
 // reads the store fresh, and going back re-reads it again. So the two
 // pages need no live sync between them at all.
 //
-// Every mutation happens in PersonalModel (prediction.js), which is
+// Every mutation happens in PersonalModel (engine/prediction.js), which is
 // DOM-free and ports to Swift. This file only decides what to show.
 
 import {
-  PersonalModel, SENT_START, MAX_IMPORT_BYTES,
-  isValidWord, matchKey, validatePersonalStore, withinOneEdit,
-} from './prediction.js';
-import { WORDS as WORDS_EN } from './words-en.js';
-import { WORDS as WORDS_CS } from './words-cs.js';
-import { WORDS_EXT as WORDS_EXT_EN } from './words-ext-en.js';
-import { WORDS_EXT as WORDS_EXT_CS } from './words-ext-cs.js';
+  PersonalModel, SENT_START, MAX_IMPORT_BYTES, SUSPECT_MAX_COUNT,
+  isValidWord, matchKey, validatePersonalStore,
+  createTypoLexicon, findTypoSuspects,
+} from './engine/index.js';
+import { WORDS as WORDS_EN } from './engine/data/words-en.js';
+import { WORDS as WORDS_CS } from './engine/data/words-cs.js';
+import { WORDS_EXT as WORDS_EXT_EN } from './engine/data/words-ext-en.js';
+import { WORDS_EXT as WORDS_EXT_CS } from './engine/data/words-ext-cs.js';
 
 const PERSONAL_KEY = 'phonekeeb.personal';
 const ROW_CAP = 300; // rows rendered per view. A phone cannot usefully
 //   scroll thousands, and search is the way to reach the tail.
 const PAIR_CAP = 8; // pairs shown inside one expanded word
 const RUN_GAP_MS = 5 * 60 * 1000; // silence that ends a run in the feed
-const SUSPECT_MAX_COUNT = 3; // a "typo" typed more often than this is a
-//   habit, not a slip, so it stops being offered for correction
-const SUSPECT_MIN_LEN = 3; // shorter words have too many one-edit
-//   neighbours for the suggestion to carry any information
 
 const $ = (id) => document.getElementById(id);
 const listEl = $('list');
@@ -96,74 +93,10 @@ $('toastUndo').addEventListener('click', () => {
 
 // ------------------------------------------------------------- suspects
 
-// The core vocabulary folded to match keys, with the best spelling and
-// count per key, plus a full membership Set that also includes the
-// extension tiers (words-ext-en.js and words-ext-cs.js). Keeping the
-// candidate scan on core keys keeps "probable target" suggestions limited
-// to common words and fast, while checking membership against core + ext
-// stops valid extension words ("dalším", "pracovala", "playlist") from
-// being falsely flagged as typos of core inflections.
-const known = new Map();
-for (const [word, count] of [...WORDS_EN, ...WORDS_CS]) {
-  const k = matchKey(word);
-  const cur = known.get(k);
-  if (!cur || cur.count < count) known.set(k, { word, count });
-}
-const knownKeys = [...known.keys()];
-let knownExtVocab = null;
-function isKnownVocabKey(k) {
-  if (known.has(k)) return true;
-  if (!knownExtVocab) {
-    knownExtVocab = new Set();
-    for (const list of [WORDS_EXT_EN, WORDS_EXT_CS]) {
-      for (let i = 0; i < list.length; i++) knownExtVocab.add(matchKey(list[i][0]));
-    }
-  }
-  return knownExtVocab.has(k);
-}
-
-// Does this learned word look like a typo of a real one? A word the
-// static vocabulary does not know, typed once or twice, one edit from a
-// common word, is nearly always a slip. Returns the word it was probably
-// meant to be, or null.
-function suspectOf(word) {
-  const k = matchKey(word);
-  if (k.length < SUSPECT_MIN_LEN || isKnownVocabKey(k)) return null;
-  let best = null;
-  let bestCount = 0;
-  for (const cand of knownKeys) {
-    // The length prefilter comes first: it removes most of the
-    // vocabulary before the character loop runs, which is what keeps a
-    // full sweep over the whole store quick enough to do on render.
-    if (Math.abs(cand.length - k.length) > 1) continue;
-    const entry = known.get(cand);
-    if (entry.count <= bestCount || !withinOneEdit(k, cand)) continue;
-    bestCount = entry.count;
-    best = entry.word;
-  }
-  return best;
-}
-
-// The full sweep is the one expensive thing on this page, so it is
-// memoized. The model object is part of the key because import, undo and
-// "forget everything" replace it outright, and a fresh model starts its
-// version back at zero.
-let suspectCache = null;
-let suspectFor = null;
-let suspectVersion = -1;
-
-function suspects() {
-  if (suspectCache && suspectFor === model && suspectVersion === model.version) return suspectCache;
-  suspectFor = model;
-  suspectVersion = model.version;
-  suspectCache = new Map();
-  for (const [word, count] of model.uni) {
-    if (count > SUSPECT_MAX_COUNT || model.pinned.has(word)) continue;
-    const fix = suspectOf(word);
-    if (fix) suspectCache.set(word, fix);
-  }
-  return suspectCache;
-}
+// Probable-typo analysis lives in engine/session.js so this page stays a
+// pure DOM view over engine/index.js.
+const typoLexicon = createTypoLexicon([WORDS_EN, WORDS_CS], [WORDS_EXT_EN, WORDS_EXT_CS]);
+const suspects = () => findTypoSuspects(model, typoLexicon);
 
 // ------------------------------------------------------------ view state
 
@@ -516,7 +449,7 @@ function wordDetail(word) {
     if (model.pinned.has(word)) {
       dl.append(el('dt', '', 'state'), el('dd', '', 'pinned, kept through decay'));
     }
-    const fix = count <= SUSPECT_MAX_COUNT ? suspectOf(word) : null;
+    const fix = count <= SUSPECT_MAX_COUNT ? typoLexicon.suspectOf(word) : null;
     if (fix) dl.append(el('dt', '', 'note'), el('dd', 'fix', `looks like a typo of "${fix}"`));
   }
   box.append(dl);

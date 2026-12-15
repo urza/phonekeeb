@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Build bigrams-en.js / bigrams-cs.js from an OPUS OpenSubtitles dump.
+"""Build engine/data/bigrams-en.js and engine/data/bigrams-cs.js from an OPUS OpenSubtitles dump.
 
 Usage:
   # Wide core+ext mode (shipped Stage 3 tier):
-  python3 tools/build-ngrams.py en os_en.txt.gz words-en.js bigrams-en.js --ext words-ext-en.js
-  python3 tools/build-ngrams.py cs os_cs.txt.gz words-cs.js bigrams-cs.js --ext words-ext-cs.js
+  python3 tools/build-ngrams.py en os_en.txt.gz engine/data/words-en.js engine/data/bigrams-en.js --ext engine/data/words-ext-en.js
+  python3 tools/build-ngrams.py cs os_cs.txt.gz engine/data/words-cs.js engine/data/bigrams-cs.js --ext engine/data/words-ext-cs.js
 
   # Legacy core-only mode:
-  python3 tools/build-ngrams.py en os_en.txt.gz words-en.js bigrams-en.js [TOP_SUCCESSORS [MIN_PAIR]]
+  python3 tools/build-ngrams.py en os_en.txt.gz engine/data/words-en.js engine/data/bigrams-en.js [TOP_SUCCESSORS [MIN_PAIR]]
 
 Input: the same monolingual OpenSubtitles v2018 dump as
 tools/build-wordlists.py (see its docstring for URLs).

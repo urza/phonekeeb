@@ -1,22 +1,23 @@
 // Word-list and n-gram loader for evaluation and latency harnesses.
-// Loads from the repo root by default and from WORDS_DIR when set:
+// Loads from engine/data by default and from WORDS_DIR when set:
 //
 //   WORDS_DIR=/tmp/lists node tools/eval-game.mjs
 //
 // When WORDS_DIR holds its own bigrams-*.js or trigrams-*.js (for example,
 // when testing a rebuilt core vocabulary), those tables load from WORDS_DIR;
-// otherwise they fall back to the repo root so extension-only depth sweeps
+// otherwise they fall back to engine/data so extension-only depth sweeps
 // need only words-*.js and words-ext-*.js in WORDS_DIR.
 
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadMiniLM } from '../mini-lm.js';
+import { loadMiniLM } from '../engine/index.js';
 
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const dataDir = path.join(repoRoot, 'engine', 'data');
 const root = process.env.WORDS_DIR
   ? path.resolve(process.env.WORDS_DIR)
-  : repoRoot;
+  : dataDir;
 const lmRoot = process.env.LM_DIR
   ? path.resolve(process.env.LM_DIR)
   : root;
@@ -35,27 +36,27 @@ const loadBinLm = async (lang) => {
   const file = `lm-${lang}.bin`;
   const primary = path.join(lmRoot, file);
   const target = existsSync(primary) ? primary
-    : existsSync(path.join(repoRoot, file)) ? path.join(repoRoot, file)
+    : existsSync(path.join(dataDir, file)) ? path.join(dataDir, file)
       : null;
   if (!target) return null;
   return loadMiniLM(readFileSync(target), { lang });
 };
 
 export const WORDS = {
-  en: await load('words-en.js', 'WORDS', repoRoot),
-  cs: await load('words-cs.js', 'WORDS', repoRoot),
+  en: await load('words-en.js', 'WORDS', dataDir),
+  cs: await load('words-cs.js', 'WORDS', dataDir),
 };
 export const WORDS_EXT = {
-  en: await load('words-ext-en.js', 'WORDS_EXT', repoRoot),
-  cs: await load('words-ext-cs.js', 'WORDS_EXT', repoRoot),
+  en: await load('words-ext-en.js', 'WORDS_EXT', dataDir),
+  cs: await load('words-ext-cs.js', 'WORDS_EXT', dataDir),
 };
 export const BIGRAMS = {
-  en: await load('bigrams-en.js', 'BIGRAMS', repoRoot),
-  cs: await load('bigrams-cs.js', 'BIGRAMS', repoRoot),
+  en: await load('bigrams-en.js', 'BIGRAMS', dataDir),
+  cs: await load('bigrams-cs.js', 'BIGRAMS', dataDir),
 };
 export const TRIGRAMS = {
-  en: await load('trigrams-en.js', 'TRIGRAMS', repoRoot),
-  cs: await load('trigrams-cs.js', 'TRIGRAMS', repoRoot),
+  en: await load('trigrams-en.js', 'TRIGRAMS', dataDir),
+  cs: await load('trigrams-cs.js', 'TRIGRAMS', dataDir),
 };
 export const MINI_LM = {
   en: await loadBinLm('en'),

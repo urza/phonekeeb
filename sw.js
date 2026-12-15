@@ -10,16 +10,17 @@
 //   revalidates GitHub Pages' 10-minute HTTP cache. An online launch
 //   therefore gets the newest index (and with it the newest ?v= set)
 //   right away; the cached copy is served only when the network fails.
-const BUILD = 47;
+const BUILD = 48;
 const CACHE = `phonekeeb-b${BUILD}`;
 
 // Everything a launch needs, pinned to this build, including the
-// extension word lists (words-ext-*.js) so offline sessions keep full
-// 475k-word coverage and dictionary.html's typo check works offline.
-// The trigram tables (~8.7 MB) and neural models (lm-*.bin, ~8.5 MiB)
-// stay absent: both are lazy-loaded behind mobile-data-saving toggles,
-// so precaching them would defeat those toggles. They are runtime-cached
-// in the fetch handler once actually fetched.
+// extension word lists (engine/data/words-ext-*.js) so offline sessions
+// keep full 475k-word coverage and dictionary.html's typo check works
+// offline. The trigram tables (~8.7 MB) and neural models
+// (engine/data/lm-*.bin, ~8.5 MiB) stay absent: both are lazy-loaded
+// behind mobile-data-saving toggles, so precaching them would defeat
+// those toggles. They are runtime-cached in the fetch handler once
+// actually fetched.
 const ASSETS = [
   './',
   './index.html',
@@ -46,14 +47,16 @@ const ASSETS = [
   `./layout.js?v=${BUILD}`,
   `./layouts.js?v=${BUILD}`,
   `./themes.js?v=${BUILD}`,
-  `./prediction.js?v=${BUILD}`,
-  `./mini-lm.js?v=${BUILD}`,
-  `./words-en.js?v=${BUILD}`,
-  `./words-cs.js?v=${BUILD}`,
-  `./words-ext-en.js?v=${BUILD}`,
-  `./words-ext-cs.js?v=${BUILD}`,
-  `./bigrams-en.js?v=${BUILD}`,
-  `./bigrams-cs.js?v=${BUILD}`,
+  `./engine/index.js?v=${BUILD}`,
+  `./engine/prediction.js?v=${BUILD}`,
+  `./engine/mini-lm.js?v=${BUILD}`,
+  `./engine/session.js?v=${BUILD}`,
+  `./engine/data/words-en.js?v=${BUILD}`,
+  `./engine/data/words-cs.js?v=${BUILD}`,
+  `./engine/data/words-ext-en.js?v=${BUILD}`,
+  `./engine/data/words-ext-cs.js?v=${BUILD}`,
+  `./engine/data/bigrams-en.js?v=${BUILD}`,
+  `./engine/data/bigrams-cs.js?v=${BUILD}`,
   `./manifest.webmanifest?v=${BUILD}`,
   './icons/icon-180.png',
   './icons/icon-192.png',

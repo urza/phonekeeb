@@ -113,8 +113,8 @@ def main():
     ap.add_argument("--limit", type=int, default=6)
     ap.add_argument("--game", action="store_true")
     ap.add_argument("--words", nargs="*",
-                    default=["words-cs.js", "words-ext-cs.js",
-                             "words-en.js", "words-ext-en.js"])
+                    default=["engine/data/words-cs.js", "engine/data/words-ext-cs.js",
+                             "engine/data/words-en.js", "engine/data/words-ext-en.js"])
     args = ap.parse_args()
 
     words = load_vocab(args.words)

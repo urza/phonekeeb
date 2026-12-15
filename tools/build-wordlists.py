@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Regenerate words-en.js / words-cs.js from wordfreq + OPUS OpenSubtitles.
+"""Regenerate engine/data/words-en.js and engine/data/words-cs.js from wordfreq + OPUS OpenSubtitles.
 
 Usage:
-  python3 tools/build-wordlists.py en os_en.txt.gz words-en.js
-  python3 tools/build-wordlists.py cs os_cs.txt.gz words-cs.js
+  python3 tools/build-wordlists.py en os_en.txt.gz engine/data/words-en.js
+  python3 tools/build-wordlists.py cs os_cs.txt.gz engine/data/words-cs.js
 
 wordfreq mode, writing both core and extension tiers from one ranking:
   python3 tools/build-wordlists.py wordfreq en auto auto \\
-      words-en.js words-ext-en.js [N|all] [os_en.txt.gz] [alpha]
+      engine/data/words-en.js engine/data/words-ext-en.js [N|all] [os_en.txt.gz] [alpha]
   python3 tools/build-wordlists.py wordfreq cs auto auto \\
-      words-cs.js words-ext-cs.js [N|all] [os_cs.txt.gz] [alpha]
+      engine/data/words-cs.js engine/data/words-ext-cs.js [N|all] [os_cs.txt.gz] [alpha]
 
 sweep mode, writing multiple combined-depth cuts from one corpus pass:
   python3 tools/build-wordlists.py sweep en os_en.txt.gz out_dir 50000,75000,100000

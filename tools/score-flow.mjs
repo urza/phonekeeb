@@ -22,8 +22,8 @@ import { LAYOUTS, buildLayout } from '../layouts.js';
 import { SECTORS, DIRECTIONS, flowJoin } from '../layout.js';
 import * as EN from './letter-ngrams-en.js';
 import * as CS from './letter-ngrams-cs.js';
-import { WORDS as WORDS_EN } from '../words-en.js';
-import { WORDS as WORDS_CS } from '../words-cs.js';
+import { WORDS as WORDS_EN } from '../engine/data/words-en.js';
+import { WORDS as WORDS_CS } from '../engine/data/words-cs.js';
 
 // Czech diacritics fold to base letters, matching how the letter
 // n-gram tables were built: the end-state keyboard is one combined

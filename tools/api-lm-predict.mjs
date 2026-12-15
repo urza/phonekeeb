@@ -429,18 +429,20 @@ function strip({ left, prefix, n = LIMIT, engine = [] }) {
 let _predictor = null;
 async function enginePredictor() {
   if (_predictor) return _predictor;
-  const { Predictor } = await import('../prediction.js');
+  const { Predictor } = await import('../engine/index.js');
   const langs = ['en', 'cs'];
   const sources = [];
   for (const l of langs) {
     const [{ WORDS }, { BIGRAMS }, { TRIGRAMS }] = await Promise.all([
-      import(`../words-${l}.js`), import(`../bigrams-${l}.js`), import(`../trigrams-${l}.js`),
+      import(`../engine/data/words-${l}.js`),
+      import(`../engine/data/bigrams-${l}.js`),
+      import(`../engine/data/trigrams-${l}.js`),
     ]);
     sources.push({ id: l, words: WORDS, bigrams: BIGRAMS, trigrams: TRIGRAMS });
   }
   _predictor = new Predictor(sources);
   for (const l of langs) {
-    const { WORDS_EXT } = await import(`../words-ext-${l}.js`);
+    const { WORDS_EXT } = await import(`../engine/data/words-ext-${l}.js`);
     _predictor.addWords(l, WORDS_EXT);
   }
   return _predictor;

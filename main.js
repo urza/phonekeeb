@@ -2,11 +2,15 @@ import { GestureDecoder, angleToSector } from './gesture-decoder.js';
 import { letterAt, validateLayout, SECTORS, DIRECTIONS, FIRST_ARM, landingSector } from './layout.js';
 import { LAYOUTS, buildLayout, DEFAULT_LAYOUT } from './layouts.js';
 import { THEMES, THEME_VARS, DEFAULT_THEME, SECTOR_COLORS } from './themes.js';
-import { Predictor, PersonalModel, applyPrefixCase } from './prediction.js';
-import { WORDS as WORDS_EN } from './words-en.js';
-import { WORDS as WORDS_CS } from './words-cs.js';
-import { BIGRAMS as BIGRAMS_EN } from './bigrams-en.js';
-import { BIGRAMS as BIGRAMS_CS } from './bigrams-cs.js';
+import {
+  Predictor, PersonalModel, LearnTracker,
+  parseTextContext, applyAcceptedSuggestion,
+  addWordsChunked, attachNeuralModels, loadMiniLM,
+} from './engine/index.js';
+import { WORDS as WORDS_EN } from './engine/data/words-en.js';
+import { WORDS as WORDS_CS } from './engine/data/words-cs.js';
+import { BIGRAMS as BIGRAMS_EN } from './engine/data/bigrams-en.js';
+import { BIGRAMS as BIGRAMS_CS } from './engine/data/bigrams-cs.js';
 
 const canvas = document.getElementById('stage');
 const ctx = canvas.getContext('2d');
@@ -63,41 +67,25 @@ try { learnEnabled = localStorage.getItem(LEARN_KEY) !== '0'; } catch {}
 
 // Write-behind: saving on every committed word would serialize the
 // whole store per word; every 20th learn (plus leaving the page) is
-// plenty for a convenience model.
-let personalDirty = 0;
-// One-word settled-outcome buffer: a separated word waits here until
-// the following word commits (or Clear / pagehide flushes the session).
-// Backspacing or delete-gliding into the word or its trailing separator
-// drops pendingLearn so corrected slips are never learned.
-let pendingLearn = null; // { items, start, end }
-
-function savePersonal() {
-  personalDirty = 0;
-  try { localStorage.setItem(PERSONAL_KEY, JSON.stringify(personal)); } catch {}
+// plenty for a convenience model. LearnTracker owns the 1-word
+// settled-outcome buffer and dirty count without touching localStorage.
+function writePersonal(model = personal) {
+  try { localStorage.setItem(PERSONAL_KEY, JSON.stringify(model)); } catch {}
 }
-
-function flushPendingLearn(nextWord = null) {
-  if (!pendingLearn) return;
-  const { items } = pendingLearn;
-  pendingLearn = null;
-  if (!learnEnabled) return;
-  for (let i = 0; i < items.length; i++) {
-    const { word, ctx } = items[i];
-    const next = i + 1 < items.length ? items[i + 1].word : nextWord;
-    personal.learn(word, next ? { ...ctx, next } : ctx);
-    personalDirty++;
-  }
-  if (personalDirty >= 20) savePersonal();
-}
+const learnTracker = new LearnTracker(personal, {
+  enabled: learnEnabled,
+  saveEvery: 20,
+  onSave: writePersonal,
+});
 
 window.addEventListener('pagehide', () => {
-  flushPendingLearn();
-  if (personalDirty) savePersonal();
+  learnTracker.flush();
+  learnTracker.save();
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
-    flushPendingLearn();
-    if (personalDirty) savePersonal();
+    learnTracker.flush();
+    learnTracker.save();
   }
 });
 
@@ -109,89 +97,11 @@ document.addEventListener('visibilitychange', () => {
 // already flushed before the freeze.
 window.addEventListener('pageshow', (e) => {
   if (!e.persisted) return;
-  pendingLearn = null;
-  personalDirty = 0;
   personal = loadPersonal();
   predictor.setPersonal(personal);
+  learnTracker.setModel(personal);
   renderSuggestions();
 });
-
-// A word is queued for learning when a separator lands right behind it:
-// the text before the caret ends in word-then-one-non-word-character.
-// Derived from the text like syncCurrentWord, so every commit path
-// (space, enter, punctuation drags and slots, chip taps) funnels
-// through one rule, while immediate backspaces or delete glides cancel
-// the buffered word before personal.learn() runs.
-function maybeLearnCommittedWord(spanWords = 1) {
-  if (!learnEnabled) return;
-  const before = typedText.slice(0, caret);
-  const canon = (w) => (personal.pinned.has(w) ? w : w.toLowerCase());
-  if (spanWords === 2) {
-    const m2 = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +([\p{L}'’]+(?:-[\p{L}'’]+)*)(?:[^\p{L}'’-]|\. )$/u);
-    if (m2 && m2[1].length <= 24 && m2[2].length <= 24) {
-      const w1 = canon(m2[1]);
-      const w2 = canon(m2[2]);
-      const rest = before.slice(0, m2.index);
-      if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn(w1);
-      const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
-      const prev2Raw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? null;
-      const recent = rest.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8).map(canon) ?? [];
-      const prev = prevRaw ? canon(prevRaw) : null;
-      const prev2 = prev2Raw ? canon(prev2Raw) : null;
-      const atStart = /(?:^|\n)\s*$/.test(rest);
-      pendingLearn = {
-        items: [
-          { word: w1, ctx: { prev, prev2, recent, atStart } },
-          { word: w2, ctx: { prev: w1, prev2: prev, recent: [...recent, w1].slice(-8), atStart: false } },
-        ],
-        start: m2.index,
-        end: before.search(/(?:[^\p{L}'’-]|\. )$/u),
-      };
-      return;
-    }
-    // Mid-text split chip before punctuation ("the cat|, right"): caret stays
-    // before ",", so queue at least the first half whose space was committed.
-    const mMid = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +([\p{L}'’]+(?:-[\p{L}'’]+)*)$/u);
-    if (mMid && mMid[1].length <= 24) {
-      const w1 = canon(mMid[1]);
-      const rest = before.slice(0, mMid.index);
-      if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn(w1);
-      const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
-      const prev2Raw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? null;
-      const recent = rest.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8).map(canon) ?? [];
-      const prev = prevRaw ? canon(prevRaw) : null;
-      const prev2 = prev2Raw ? canon(prev2Raw) : null;
-      const atStart = /(?:^|\n)\s*$/.test(rest);
-      pendingLearn = {
-        items: [{ word: w1, ctx: { prev, prev2, recent, atStart } }],
-        start: mMid.index,
-        end: mMid.index + mMid[1].length,
-      };
-      return;
-    }
-  }
-  // Match either one trailing non-word code point (including astral emoji)
-  // or the two-character ". " produced by double-tap-center period.
-  const m = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*)(?:[^\p{L}'’-]|\. )$/u);
-  if (!m || m[1].length > 24) return;
-  const word = canon(m[1]);
-  const rest = before.slice(0, m.index);
-  if (pendingLearn && rest.length >= pendingLearn.end) flushPendingLearn(word);
-  const prevRaw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? null;
-  // The word before prev, only when spaces alone separate all three.
-  // Same rule renderSuggestions uses to address the trigram tables, so
-  // the personal trigrams are learned under the context that reads them.
-  const prev2Raw = rest.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? null;
-  const recent = rest.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8).map(canon) ?? [];
-  const prev = prevRaw ? canon(prevRaw) : null;
-  const prev2 = prev2Raw ? canon(prev2Raw) : null;
-  const atStart = /(?:^|\n)\s*$/.test(rest);
-  pendingLearn = {
-    items: [{ word, ctx: { prev, prev2, recent, atStart } }],
-    start: m.index,
-    end: m.index + m[1].length,
-  };
-}
 
 // The build number this script was loaded under, taken from the ?v=
 // query that index.html pins on every asset. Shown in the HUD so a
@@ -407,14 +317,7 @@ function toLocalPoint(event) {
 }
 
 function insertAtCaret(s) {
-  if (pendingLearn) {
-    if (caret < pendingLearn.start) {
-      pendingLearn.start += s.length;
-      pendingLearn.end += s.length;
-    } else if (caret <= pendingLearn.end) {
-      pendingLearn = null;
-    }
-  }
+  learnTracker.onInsert(caret, s.length);
   typedText = typedText.slice(0, caret) + s + typedText.slice(caret);
   caret += s.length;
 }
@@ -424,14 +327,7 @@ function insertAtCaret(s) {
 // still down.
 function deleteBeforeCaret(n) {
   const cut = Math.min(n, caret);
-  if (pendingLearn) {
-    if (caret <= pendingLearn.start) {
-      pendingLearn.start -= cut;
-      pendingLearn.end -= cut;
-    } else if (caret - cut < pendingLearn.end) {
-      pendingLearn = null;
-    }
-  }
+  learnTracker.onDeleteBefore(caret, cut);
   const removed = typedText.slice(caret - cut, caret);
   typedText = typedText.slice(0, caret - cut) + typedText.slice(caret);
   caret -= cut;
@@ -440,11 +336,9 @@ function deleteBeforeCaret(n) {
 
 // The prediction prefix is derived from the text, not accumulated:
 // deletes, caret moves, and glide edits would all have to maintain an
-// accumulator. Letters, in-word apostrophes, and internal hyphens
-// (Czech "-li" clitics such as "je-li") continue a word; standalone
-// punctuation ends it.
+// accumulator.
 function syncCurrentWord() {
-  currentWord = typedText.slice(0, caret).match(/(?:[\p{L}'’]+(?:-[\p{L}'’]+)*-?)?$/u)[0];
+  currentWord = parseTextContext(typedText, caret).prefix;
 }
 
 // Double-tap-the-center writes a period, the standard phone
@@ -491,7 +385,7 @@ function commitGesture(commit) {
     if (letter) insertAtCaret(letter);
     lastSpaceTapAt = 0;
   }
-  maybeLearnCommittedWord();
+  learnTracker.commitFromText(typedText, caret);
   syncCurrentWord();
   renderSuggestions();
 }
@@ -500,7 +394,6 @@ function applyFunction(sector) {
   const fn = FUNCTION_KEYS[sector];
   if (fn === 'backspace') {
     deleteBeforeCaret(1);
-    if (pendingLearn && caret <= pendingLearn.end) pendingLearn = null;
   } else if (fn === 'enter') {
     insertAtCaret('\n');
   }
@@ -516,20 +409,9 @@ let suggestionsDirty = false;
 
 function renderSuggestions() {
   suggestionsDirty = false;
-  // Bigram context: the completed word before the current prefix, valid
-  // only when spaces alone separate them; punctuation or a newline
-  // resets it. The language posterior reads further back: the last few
-  // words regardless of punctuation.
-  const before = typedText.slice(0, caret - currentWord.length);
-  const prev = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) *$/u)?.[1] ?? '';
-  // The word before prev, only when spaces alone separate all three:
-  // it addresses the trigram tables.
-  const prev2 = before.match(/([\p{L}'’]+(?:-[\p{L}'’]+)*) +[\p{L}'’]+(?:-[\p{L}'’]+)* *$/u)?.[1] ?? '';
-  const recent = before.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8) ?? [];
-  // Start of a message or line: the personal model's SENT_START
-  // bigrams predict first words there.
-  const start = /(?:^|\n)\s*$/.test(before);
-  const words = predictor.predict(currentWord, 6, { prev, prev2, recent, start, textBefore: before });
+  const textCtx = parseTextContext(typedText, caret);
+  currentWord = textCtx.prefix;
+  const words = predictor.predict(textCtx.prefix, 6, textCtx);
   // DOM building, not innerHTML: the verbatim chip echoes typed text,
   // and the future personal dictionary echoes learned text.
   suggestionsEl.replaceChildren(...words.map((w) => {
@@ -606,27 +488,11 @@ suggestionsEl.addEventListener('click', (e) => {
   if (!rawWord) return;
   chipPointerId = null;
   suggestionsDirty = false;
-  // Replace the whole word around the caret, not only the prefix the
-  // prediction matched on: correcting "wh|ot" via "what" or "je|-li" via
-  // "je-li" must not leave the word tail behind.
-  const afterCaret = typedText.slice(caret);
-  const tail = !currentWord || currentWord.endsWith('-')
-    ? afterCaret.match(/^(?:[\p{L}'’]+(?:-[\p{L}'’]+)*)?/u)[0]
-    : afterCaret.match(/^[\p{L}'’]*(?:-[\p{L}'’]+)*/u)[0];
-  const word = applyPrefixCase(rawWord, currentWord || tail);
-  const start = caret - currentWord.length;
-  if (pendingLearn && start <= pendingLearn.end) pendingLearn = null;
-  const rest = typedText.slice(caret + tail.length);
-  // A space follows the word only at the end of the text; mid-text the
-  // existing separator stays (no double space, no space before ",").
-  const addSpace = rest === '';
-  typedText = typedText.slice(0, start) + word + (addSpace ? ' ' : '') + rest;
-  caret = start + word.length + (addSpace || rest.startsWith(' ') ? 1 : 0);
-  // An accepted chip is a committed word too (the caret sits right
-  // after the word's separator when one exists). Two-word missing-space
-  // repair chips ("the cat", "jak se") queue both halves as separate
-  // single-word commits so PersonalModel never receives a space token.
-  maybeLearnCommittedWord(word.includes(' ') ? 2 : 1);
+  const accepted = applyAcceptedSuggestion(typedText, caret, rawWord);
+  learnTracker.onReplace(accepted.replaceStart);
+  typedText = accepted.text;
+  caret = accepted.caret;
+  learnTracker.commitFromText(typedText, caret, accepted.spanWords);
   syncCurrentWord();
   renderSuggestions();
   renderOutput();
@@ -966,12 +832,10 @@ canvas.addEventListener('pointerdown', (e) => {
   const result = decoder.pointerDown(x, y);
   if (result.state === 'outside') {
     const angle = (Math.atan2(y - center.y, x - center.x) * 180) / Math.PI;
-    const savedPending = pendingLearn ? { ...pendingLearn } : null;
+    const savedPending = learnTracker.snapshotPending();
     glide = { sector: angleToSector(angle), x0: x, y0: y, active: false, deleted: '', caret0: caret, savedPending };
   } else if (result.state === 'center' && !currentWord && typedText) {
-    const before = typedText.slice(0, caret);
-    const recent = before.match(/[\p{L}'’]+(?:-[\p{L}'’]+)*/gu)?.slice(-8) ?? [];
-    predictor.prefetchContext({ recent, textBefore: before });
+    predictor.prefetchContext(parseTextContext(typedText, caret));
   }
   handleResult(result, { x, y });
 });
@@ -993,8 +857,8 @@ canvas.addEventListener('pointerup', (e) => {
   // not fire a second edit on top.
   const suppressTap = glide?.active && result.committed?.type === 'function';
   if (glide?.active && glide.sector === 'E') {
-    if (!glide.deleted && glide.savedPending) pendingLearn = glide.savedPending;
-    else if (pendingLearn && caret <= pendingLearn.end) pendingLearn = null;
+    if (!glide.deleted && glide.savedPending) learnTracker.restorePending(glide.savedPending);
+    else if (learnTracker.pending && caret <= learnTracker.pending.end) learnTracker.cancelPending();
   }
   glide = null;
   if (result.committed && !suppressTap) commitGesture(result.committed);
@@ -1013,7 +877,7 @@ canvas.addEventListener('pointercancel', (e) => {
   if (glide) {
     if (glide.active && glide.sector === 'E') {
       if (glide.deleted) insertAtCaret(glide.deleted);
-      pendingLearn = glide.savedPending;
+      learnTracker.restorePending(glide.savedPending);
     } else if (glide.active && glide.sector === 'N') {
       caret = Math.max(0, Math.min(typedText.length, glide.caret0));
     }
@@ -1062,30 +926,16 @@ async function loadExtWords() {
   if (document.body.dataset.extWords === '1') return;
   try {
     const [en, cs] = await Promise.all([
-      import('./words-ext-en.js'),
-      import('./words-ext-cs.js'),
+      import('./engine/data/words-ext-en.js'),
+      import('./engine/data/words-ext-cs.js'),
     ]);
-    // Time-budgeted slices (~6 ms per macrotask): feeding all 469k words
-    // at once blocks the main thread, while yielding via rAF every 4000
-    // words would wait 118 frames (~2 s) and stall in background tabs.
-    const CHUNK = 4000;
-    const SLICE_BUDGET_MS = 6;
-    let sliceStart = performance.now();
-    for (const [id, list] of [['en', en.WORDS_EXT], ['cs', cs.WORDS_EXT]]) {
-      for (let i = 0; i < list.length; i += CHUNK) {
-        predictor.addWords(id, list.slice(i, i + CHUNK));
-        if (performance.now() - sliceStart >= SLICE_BUDGET_MS) {
-          await new Promise((r) => setTimeout(r, 0));
-          sliceStart = performance.now();
-        }
-      }
-    }
+    await addWordsChunked(predictor, [['en', en.WORDS_EXT], ['cs', cs.WORDS_EXT]]);
   } catch (e) {
     // Offline with an old cache: the core vocabulary keeps working, so
     // this must not throw. But a silent catch hid a real fault for
     // days: Safari could not parse the old array-literal form of
-    // words-ext-cs.js at all ("Maximum call stack size exceeded"), so
-    // the phone typed on 6000 words while the desktop had 200000 and
+    // engine/data/words-ext-cs.js ("Maximum call stack size exceeded"),
+    // so the phone typed on 6000 words while the desktop had 200000 and
     // nothing anywhere said so. The HUD now carries it.
     document.body.dataset.extWords = 'failed';
     extError = e?.message ? String(e.message).slice(0, 40) : 'failed';
@@ -1107,8 +957,8 @@ async function loadTrigrams() {
   triError = '';
   try {
     const [en, cs] = await Promise.all([
-      import('./trigrams-en.js'),
-      import('./trigrams-cs.js'),
+      import('./engine/data/trigrams-en.js'),
+      import('./engine/data/trigrams-cs.js'),
     ]);
     if (!trigramsEnabled) return;
     predictor.setTrigrams('en', en.TRIGRAMS);
@@ -1153,15 +1003,16 @@ async function loadNeuralModels() {
   const myGen = ++lmGen;
   lmError = '';
   try {
-    const { loadMiniLM } = await import('./mini-lm.js');
     const [enLm, csLm] = await Promise.all([
-      loadMiniLM(`./lm-en.bin?v=${BUILD}`, { lang: 'en' }),
-      loadMiniLM(`./lm-cs.bin?v=${BUILD}`, { lang: 'cs' }),
+      loadMiniLM(`./engine/data/lm-en.bin?v=${BUILD}`, { lang: 'en' }),
+      loadMiniLM(`./engine/data/lm-cs.bin?v=${BUILD}`, { lang: 'cs' }),
     ]);
-    if (extReady) await extReady;
-    if (!neuralEnabled || myGen !== lmGen) return;
-    predictor.setNeuralModel('en', enLm);
-    predictor.setNeuralModel('cs', csLm);
+    const attached = await attachNeuralModels(
+      predictor,
+      [['en', enLm], ['cs', csLm]],
+      { after: extReady, isCancelled: () => !neuralEnabled || myGen !== lmGen },
+    );
+    if (!attached) return;
   } catch (e) {
     if (!neuralEnabled || myGen !== lmGen) return;
     predictor.clearNeuralModels();
@@ -1199,14 +1050,13 @@ if (neuralLmEl) {
 learnTypingEl.checked = learnEnabled;
 learnTypingEl.addEventListener('change', () => {
   learnEnabled = learnTypingEl.checked;
-  if (!learnEnabled) pendingLearn = null;
+  learnTracker.setEnabled(learnEnabled);
   try { localStorage.setItem(LEARN_KEY, learnEnabled ? '1' : '0'); } catch {}
 });
 forgetTypingEl.addEventListener('click', () => {
-  pendingLearn = null;
   personal = new PersonalModel(null);
   predictor.setPersonal(personal);
-  personalDirty = 0;
+  learnTracker.setModel(personal);
   try { localStorage.removeItem(PERSONAL_KEY); } catch {}
   renderSuggestions();
 });
@@ -1221,7 +1071,7 @@ sectorColorsEl.addEventListener('change', () => {
 });
 
 clearButton.addEventListener('click', () => {
-  flushPendingLearn();
+  learnTracker.flush();
   typedText = '';
   caret = 0;
   currentWord = '';
@@ -1273,7 +1123,7 @@ function typeFromPanel(text) {
   // A panel character ends the current word for prediction, and a
   // period must not appear from a space tapped before it.
   lastSpaceTapAt = 0;
-  maybeLearnCommittedWord();
+  learnTracker.commitFromText(typedText, caret);
   syncCurrentWord();
   renderSuggestions();
   renderOutput();
@@ -1282,14 +1132,13 @@ function typeFromPanel(text) {
 function editFromPanel(action) {
   if (action === 'backspace') {
     deleteBeforeCaret(1);
-    if (pendingLearn && caret <= pendingLearn.end) pendingLearn = null;
   } else if (action === 'space') {
     insertAtCaret(' ');
   } else if (action === 'enter') {
     insertAtCaret('\n');
   }
   lastSpaceTapAt = 0;
-  maybeLearnCommittedWord();
+  learnTracker.commitFromText(typedText, caret);
   // A backspace can uncover a word, so the prefix is re-read like any
   // other edit.
   syncCurrentWord();
