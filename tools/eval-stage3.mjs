@@ -29,7 +29,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } 
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Predictor, matchKey, stripDiacritics } from '../prediction.js';
+import { Predictor, matchKey, stripDiacritics } from '../engine/index.js';
 import { WORDS, WORDS_EXT, BIGRAMS, TRIGRAMS, MINI_LM, attachNeuralModels, WORDS_DIR } from './load-words.mjs';
 import {
   mulberry32, mcnemarTest, pairedBootstrapMeanCI, pairedBootstrapRatioCI,

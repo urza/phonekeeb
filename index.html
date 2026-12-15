@@ -11,7 +11,7 @@
      sw.js caches one pinned build for offline use; freshness still
      comes from the ?v= pinning below (the worker fetches navigations
      network-first and never mixes two builds). -->
-<link rel="manifest" href="manifest.webmanifest?v=47" />
+<link rel="manifest" href="manifest.webmanifest?v=48" />
 <!-- JS keeps this meta in sync with the active theme's --bg. -->
 <meta name="theme-color" content="#fafafa" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -25,7 +25,7 @@
      Bump every ?v= across all five HTML pages (index.html, cards.html,
      game.html, dictionary.html, bench.html) and the BUILD constant in
      sw.js together on each push (grep "?v="). -->
-<link rel="stylesheet" href="style.css?v=47" />
+<link rel="stylesheet" href="style.css?v=48" />
 </head>
 <body>
 <header>
@@ -166,26 +166,28 @@
 <script type="importmap">
 {
   "imports": {
-    "./gesture-decoder.js": "./gesture-decoder.js?v=47",
-    "./layout.js": "./layout.js?v=47",
-    "./layouts.js": "./layouts.js?v=47",
-    "./themes.js": "./themes.js?v=47",
-    "./prediction.js": "./prediction.js?v=47",
-    "./mini-lm.js": "./mini-lm.js?v=47",
-    "./words-en.js": "./words-en.js?v=47",
-    "./words-cs.js": "./words-cs.js?v=47",
-    "./bigrams-en.js": "./bigrams-en.js?v=47",
-    "./bigrams-cs.js": "./bigrams-cs.js?v=47",
-    "./trigrams-en.js": "./trigrams-en.js?v=47",
-    "./trigrams-cs.js": "./trigrams-cs.js?v=47",
-    "./words-ext-en.js": "./words-ext-en.js?v=47",
-    "./words-ext-cs.js": "./words-ext-cs.js?v=47",
-    "./emoji-picker.js": "./emoji-picker.js?v=47",
-    "./emoji-data.js": "./emoji-data.js?v=47",
-    "./symbols-pad.js": "./symbols-pad.js?v=47"
+    "./gesture-decoder.js": "./gesture-decoder.js?v=48",
+    "./layout.js": "./layout.js?v=48",
+    "./layouts.js": "./layouts.js?v=48",
+    "./themes.js": "./themes.js?v=48",
+    "./engine/index.js": "./engine/index.js?v=48",
+    "./engine/prediction.js": "./engine/prediction.js?v=48",
+    "./engine/mini-lm.js": "./engine/mini-lm.js?v=48",
+    "./engine/session.js": "./engine/session.js?v=48",
+    "./engine/data/words-en.js": "./engine/data/words-en.js?v=48",
+    "./engine/data/words-cs.js": "./engine/data/words-cs.js?v=48",
+    "./engine/data/bigrams-en.js": "./engine/data/bigrams-en.js?v=48",
+    "./engine/data/bigrams-cs.js": "./engine/data/bigrams-cs.js?v=48",
+    "./engine/data/trigrams-en.js": "./engine/data/trigrams-en.js?v=48",
+    "./engine/data/trigrams-cs.js": "./engine/data/trigrams-cs.js?v=48",
+    "./engine/data/words-ext-en.js": "./engine/data/words-ext-en.js?v=48",
+    "./engine/data/words-ext-cs.js": "./engine/data/words-ext-cs.js?v=48",
+    "./emoji-picker.js": "./emoji-picker.js?v=48",
+    "./emoji-data.js": "./emoji-data.js?v=48",
+    "./symbols-pad.js": "./symbols-pad.js?v=48"
   }
 }
 </script>
-<script type="module" src="main.js?v=47"></script>
+<script type="module" src="main.js?v=48"></script>
 </body>
 </html>

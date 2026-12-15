@@ -12,7 +12,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { Predictor, matchKey } from '../prediction.js';
+import { Predictor, matchKey } from '../engine/index.js';
 import { WORDS, WORDS_EXT, BIGRAMS, TRIGRAMS, MINI_LM, attachNeuralModels, WORDS_DIR } from './load-words.mjs';
 import { CASES } from './game-cases.mjs';
 import {

@@ -10,8 +10,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MiniLM, loadMiniLM, vocabChecksum } from '../mini-lm.js';
-import { Predictor, PersonalModel } from '../prediction.js';
+import { MiniLM, loadMiniLM, vocabChecksum } from '../engine/mini-lm.js';
+import { Predictor, PersonalModel } from '../engine/prediction.js';
 
 let failures = 0;
 function check(name, ok, detail = '') {
@@ -248,10 +248,10 @@ check('chunked sliding window past block advances incrementally by 1 position',
   slideLm.cachedLen === prevCachedLen + 1 && slideLm.cachedLen <= slideLm.block,
   `${prevCachedLen} -> ${slideLm.cachedLen}`);
 
-// 5. Shipped binaries smoke check when present at repo root.
+// 5. Shipped binaries smoke check when present in engine/data.
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 for (const lang of ['en', 'cs']) {
-  const binPath = path.join(rootDir, `lm-${lang}.bin`);
+  const binPath = path.join(rootDir, 'engine', 'data', `lm-${lang}.bin`);
   if (existsSync(binPath)) {
     const shipped = await loadMiniLM(readFileSync(binPath), { lang });
     const p = shipped.evalTokens([shipped.bosId]);
@@ -260,9 +260,9 @@ for (const lang of ['en', 'cs']) {
   }
 }
 
-// 6. Purity check: mini-lm.js must stay 100% DOM-free and dependency-free.
-const src = readFileSync(path.join(rootDir, 'mini-lm.js'), 'utf8').replace(/^\s*\/\/.*$/gm, '');
-check('mini-lm.js stays DOM-free and wheel-free',
+// 6. Purity check: engine/mini-lm.js must stay 100% DOM-free and dependency-free.
+const src = readFileSync(path.join(rootDir, 'engine', 'mini-lm.js'), 'utf8').replace(/^\s*\/\/.*$/gm, '');
+check('engine/mini-lm.js stays DOM-free and wheel-free',
   !/\b(?:document|window|navigator|localStorage|HTMLElement|GestureDecoder)\b/.test(src));
 
 process.exit(failures ? 1 : 0);

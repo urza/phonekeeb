@@ -17,7 +17,7 @@ import { createInterface } from 'node:readline';
 import { createGunzip } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Predictor, matchKey } from '../prediction.js';
+import { Predictor, matchKey } from '../engine/index.js';
 
 const HOLDOUT_MOD = 100;
 const PREFIX_BYTES = (Number(process.env.EVAL_PREFIX_MB) || 80) * 1024 * 1024;
@@ -134,14 +134,14 @@ function corrupt(prefix2, rng) {
 const langs = ['en', 'cs'];
 const sources = {};
 for (const l of langs) {
-  const { WORDS } = await import(`../words-${l}.js`);
-  const { BIGRAMS } = await import(`../bigrams-${l}.js`);
-  const { TRIGRAMS } = await import(`../trigrams-${l}.js`);
+  const { WORDS } = await import(`../engine/data/words-${l}.js`);
+  const { BIGRAMS } = await import(`../engine/data/bigrams-${l}.js`);
+  const { TRIGRAMS } = await import(`../engine/data/trigrams-${l}.js`);
   sources[l] = { id: l, words: WORDS, bigrams: BIGRAMS, trigrams: TRIGRAMS };
 }
 const predictor = new Predictor(langs.map((l) => sources[l]));
 for (const l of langs) {
-  const { WORDS_EXT } = await import(`../words-ext-${l}.js`);
+  const { WORDS_EXT } = await import(`../engine/data/words-ext-${l}.js`);
   predictor.addWords(l, WORDS_EXT);
 }
 

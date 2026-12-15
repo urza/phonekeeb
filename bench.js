@@ -8,12 +8,11 @@
 // Deliberately not part of the keyboard page: it loads the trigram
 // tables unconditionally, which the data-saving toggle exists to avoid.
 
-import { Predictor } from './prediction.js';
-import { loadMiniLM } from './mini-lm.js';
-import { WORDS as WEN } from './words-en.js';
-import { WORDS as WCS } from './words-cs.js';
-import { BIGRAMS as BEN } from './bigrams-en.js';
-import { BIGRAMS as BCS } from './bigrams-cs.js';
+import { Predictor, loadMiniLM } from './engine/index.js';
+import { WORDS as WEN } from './engine/data/words-en.js';
+import { WORDS as WCS } from './engine/data/words-cs.js';
+import { BIGRAMS as BEN } from './engine/data/bigrams-en.js';
+import { BIGRAMS as BCS } from './engine/data/bigrams-cs.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (text) => { $('status').textContent = text; };
@@ -239,8 +238,8 @@ async function run() {
   const stamp = Date.now();
   t = performance.now();
   const [xen, xcs] = await step('fetching the extension tier, 8.6 MB', Promise.all([
-    coldImport('./words-ext-en.js', stamp),
-    coldImport('./words-ext-cs.js', stamp),
+    coldImport('./engine/data/words-ext-en.js', stamp),
+    coldImport('./engine/data/words-ext-cs.js', stamp),
   ]));
   const fetchMs = performance.now() - t;
   t = performance.now();
@@ -261,8 +260,8 @@ async function run() {
   await frame();
   t = performance.now();
   const [ten, tcs] = await step('fetching the trigram tables, 8.7 MB', Promise.all([
-    coldImport('./trigrams-en.js', stamp),
-    coldImport('./trigrams-cs.js', stamp),
+    coldImport('./engine/data/trigrams-en.js', stamp),
+    coldImport('./engine/data/trigrams-cs.js', stamp),
   ]));
   mark('attaching the trigram tables');
   await frame();
@@ -279,8 +278,8 @@ async function run() {
   await frame();
   t = performance.now();
   const [lmEn, lmCs] = await step('fetching the neural models, 8.9 MB', Promise.all([
-    loadMiniLM(`./lm-en.bin?v=${BUILD}&bench=${stamp}`, { lang: 'en' }),
-    loadMiniLM(`./lm-cs.bin?v=${BUILD}&bench=${stamp}`, { lang: 'cs' }),
+    loadMiniLM(`./engine/data/lm-en.bin?v=${BUILD}&bench=${stamp}`, { lang: 'en' }),
+    loadMiniLM(`./engine/data/lm-cs.bin?v=${BUILD}&bench=${stamp}`, { lang: 'cs' }),
   ]));
   mark('attaching the neural models');
   await frame();

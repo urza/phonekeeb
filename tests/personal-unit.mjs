@@ -8,9 +8,11 @@
 import {
   Predictor, PersonalModel, SENT_START, MAX_WORD_LEN, MAX_IMPORT_BYTES,
   isValidWord, validatePersonalStore, withinOneEdit, dayNumber,
-} from '../prediction.js';
-import { WORDS as WORDS_EN } from '../words-en.js';
-import { WORDS as WORDS_CS } from '../words-cs.js';
+  parseTextContext, applyAcceptedSuggestion, LearnTracker,
+  createTypoLexicon, findTypoSuspects, addWordsChunked,
+} from '../engine/index.js';
+import { WORDS as WORDS_EN } from '../engine/data/words-en.js';
+import { WORDS as WORDS_CS } from '../engine/data/words-cs.js';
 
 let failures = 0;
 function check(name, ok, detail) {
@@ -420,5 +422,74 @@ check('sequential single-word learn from split chip records clean bigram and pas
     && splitStore.uni.get('cat') === 1
     && splitStore.bi.get('the')?.get('cat') === 1
     && validatePersonalStore(JSON.stringify(splitStore)).bi.get('the')?.get('cat') === 1);
+
+// --- Universal engine/session.js helpers: context, chip replace, LearnTracker, suspects ---
+const ctxMid = parseTextContext('co se whot, next', 8);
+check('parseTextContext extracts prefix, tail, prev, prev2, and span around mid-word caret',
+  ctxMid.prefix === 'wh'
+    && ctxMid.tail === 'ot'
+    && ctxMid.prev === 'se'
+    && ctxMid.prev2 === 'co'
+    && ctxMid.replaceStart === 6
+    && ctxMid.replaceEnd === 10
+    && ctxMid.start === false,
+  JSON.stringify(ctxMid));
+
+const repEnd = applyAcceptedSuggestion('hello thecat', 12, 'the cat');
+check('applyAcceptedSuggestion replaces prefix at end, adds space, and flags 2-word split',
+  repEnd.text === 'hello the cat ' && repEnd.caret === 14 && repEnd.spanWords === 2,
+  JSON.stringify(repEnd));
+
+const repMid = applyAcceptedSuggestion('whot, ok', 2, 'what');
+check('applyAcceptedSuggestion replaces whole word mid-text without adding space before comma',
+  repMid.text === 'what, ok' && repMid.caret === 4 && repMid.spanWords === 1,
+  JSON.stringify(repMid));
+
+const trackedModel = new PersonalModel(null);
+let savedSnapshots = 0;
+const tracker = new LearnTracker(trackedModel, {
+  saveEvery: 2,
+  onSave: () => { savedSnapshots++; },
+});
+tracker.commitFromText('zyx ', 4);
+tracker.onDeleteBefore(4, 1); // backspace trailing space cancels pending word
+tracker.commitFromText('hello ', 6);
+tracker.commitFromText('hello world ', 12); // settles "hello", queues "world"
+check('LearnTracker cancels backspaced slip and settles prior word when next word commits',
+  !trackedModel.uni.has('zyx')
+    && trackedModel.uni.get('hello') === 1
+    && !trackedModel.uni.has('world'));
+tracker.flush(); // settles "world" -> 2nd learn triggers saveEvery: 2
+check('LearnTracker flushes pending buffer and fires write-behind onSave at threshold',
+  trackedModel.uni.get('world') === 1 && savedSnapshots === 1 && tracker.dirty === 0);
+
+const splitLearnModel = new PersonalModel(null);
+const splitTracker = new LearnTracker(splitLearnModel);
+splitTracker.commitFromText('the cat ', 8, 2);
+splitTracker.flush();
+check('LearnTracker 2-word split commit learns sequential single words and bigram',
+  splitLearnModel.uni.get('the') === 1
+    && splitLearnModel.uni.get('cat') === 1
+    && splitLearnModel.bi.get('the')?.get('cat') === 1);
+
+const susModel = new PersonalModel(null);
+susModel.learn('teh');
+susModel.learn('playlist');
+susModel.pin('hlpe');
+const lexicon = createTypoLexicon([WORDS_EN, WORDS_CS], [[['playlist', 50]]]);
+const susMap = findTypoSuspects(susModel, lexicon);
+check('findTypoSuspects flags 1-edit core typo while skipping ext and pinned words',
+  susMap.get('teh') === 'the' && !susMap.has('playlist') && !susMap.has('hlpe'),
+  JSON.stringify([...susMap]));
+
+const chunkPred = new Predictor([{ id: 'en', words: [['hello', 100]] }]);
+let yields = 0;
+await addWordsChunked(chunkPred, [['en', [['alpha', 10], ['beta', 9], ['gamma', 8]]]], {
+  chunkSize: 2,
+  sliceBudgetMs: 0,
+  yieldSlice: async () => { yields++; },
+});
+check('addWordsChunked streams chunks and invokes caller yield hook',
+  chunkPred.predict('gam', 3).includes('gamma') && yields === 2);
 
 process.exit(failures ? 1 : 0);

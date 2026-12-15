@@ -22,7 +22,7 @@ droneboard-research.md Section 4.2):
      controlled ablations.
   6. Export to pre-compressed MLM1 binary (--export-bin) in per-row INT8 or
      INT4-group32 quantization for zero-dependency browser inference in
-     mini-lm.js.
+     engine/mini-lm.js.
 
 Usage:
   ~/.cache/pk-venv/bin/python tools/train-mini-lm.py --prepare en \\
@@ -30,7 +30,7 @@ Usage:
   ~/.cache/pk-venv/bin/python tools/train-mini-lm.py --train --lang en \\
       --cache-dir /tmp/pk-lm --vocab 20479 --dim 128 --layers 6 \\
       --steps 6000 --out /tmp/pk-lm/en-striped.pt \\
-      --export-bin lm-en.bin --quant 8
+      --export-bin engine/data/lm-en.bin --quant 8
 """
 import argparse
 import gzip
@@ -134,8 +134,11 @@ def read_js_words(path: Path) -> list[tuple[str, int]]:
 
 
 def load_full_lexicon(repo_root: Path, lang: str) -> tuple[list[str], np.ndarray]:
-    core = read_js_words(repo_root / f"words-{lang}.js")
-    ext_path = repo_root / f"words-ext-{lang}.js"
+    data_dir = repo_root / "engine" / "data"
+    if not (data_dir / f"words-{lang}.js").exists() and (repo_root / f"words-{lang}.js").exists():
+        data_dir = repo_root
+    core = read_js_words(data_dir / f"words-{lang}.js")
+    ext_path = data_dir / f"words-ext-{lang}.js"
     ext = read_js_words(ext_path) if ext_path.exists() else []
     core_sum = float(sum(c for _, c in core))
     words = []

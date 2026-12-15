@@ -10,7 +10,7 @@
 // The prefixes are taken from the word lists themselves, so a bigger
 // vocabulary is measured on its own words, not on English-only ones.
 
-import { Predictor } from '../prediction.js';
+import { Predictor } from '../engine/index.js';
 import { WORDS, WORDS_EXT, BIGRAMS, TRIGRAMS, MINI_LM, attachNeuralModels, WORDS_DIR } from './load-words.mjs';
 
 const t0 = performance.now();

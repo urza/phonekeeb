@@ -9,11 +9,11 @@
 import {
   Predictor, PersonalModel, applyPrefixCase, stripDiacritics, matchKey,
   withinOneEditPrefix, defaultTypoScorer,
-} from '../prediction.js';
-import { WORDS as WORDS_EN } from '../words-en.js';
-import { WORDS as WORDS_CS } from '../words-cs.js';
-import { BIGRAMS as BIGRAMS_EN } from '../bigrams-en.js';
-import { BIGRAMS as BIGRAMS_CS } from '../bigrams-cs.js';
+} from '../engine/index.js';
+import { WORDS as WORDS_EN } from '../engine/data/words-en.js';
+import { WORDS as WORDS_CS } from '../engine/data/words-cs.js';
+import { BIGRAMS as BIGRAMS_EN } from '../engine/data/bigrams-en.js';
+import { BIGRAMS as BIGRAMS_CS } from '../engine/data/bigrams-cs.js';
 
 let failures = 0;
 function check(name, ok, detail) {
@@ -110,8 +110,8 @@ check('re-added core word stays single',
 
 // Extension tier, real tables: the prediction-game coverage misses
 // (prediction-game-analysis.md, cause A) must stay fixed.
-const { WORDS_EXT: XEN } = await import('../words-ext-en.js');
-const { WORDS_EXT: XCS } = await import('../words-ext-cs.js');
+const { WORDS_EXT: XEN } = await import('../engine/data/words-ext-en.js');
+const { WORDS_EXT: XCS } = await import('../engine/data/words-ext-cs.js');
 p.addWords('en', XEN);
 p.addWords('cs', XCS);
 const delib = p.predict('deliberat', 5);
@@ -384,10 +384,10 @@ check('wide-bigram ext successors do not duplicate into columnar topExact buffer
   JSON.stringify(dedupBiPred.predict('p', 6, { prev: 'after' })));
 
 const predSource = await (await import('node:fs/promises')).readFile(
-  new URL('../prediction.js', import.meta.url), 'utf8',
+  new URL('../engine/prediction.js', import.meta.url), 'utf8',
 );
 const predCode = predSource.replace(/^\s*\/\/.*$/gm, '');
-check('prediction.js stays DOM-free and wheel-free',
+check('engine/prediction.js stays DOM-free and wheel-free',
   !/\b(?:document|window|navigator|localStorage|HTMLElement|GestureDecoder)\b/.test(predCode));
 
 process.exit(failures ? 1 : 0);

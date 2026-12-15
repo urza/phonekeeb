@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build trigrams-en.js / trigrams-cs.js from an OPUS OpenSubtitles dump.
+"""Build engine/data/trigrams-en.js and engine/data/trigrams-cs.js from an OPUS OpenSubtitles dump.
 
 Usage:
-  python3 tools/build-trigrams.py en os_en.txt.gz words-en.js trigrams-en.js
-  python3 tools/build-trigrams.py cs os_cs.txt.gz words-cs.js trigrams-cs.js
+  python3 tools/build-trigrams.py en os_en.txt.gz engine/data/words-en.js engine/data/trigrams-en.js
+  python3 tools/build-trigrams.py cs os_cs.txt.gz engine/data/words-cs.js engine/data/trigrams-cs.js
 
 The trigram layer of the scored-prediction design
 (word-prediction-research.md): contexts are adjacent in-vocabulary
@@ -44,7 +44,7 @@ TOP_SUCCESSORS = 8  # swept 4 -> 8 on 2026-08-27, after the gamma
 #   (prefix-2 hit@1 +1.5pp en / +1.0pp cs, typo-2 hit@3 +2.3 / +1.5).
 #   These tables are lazy-loaded behind the "Trigram data" toggle, so
 #   the extra ~300 KB gzipped costs nothing at first paint.
-QUANT_K = 8        # keep in sync with build-ngrams.py and prediction.js
+QUANT_K = 8        # keep in sync with build-ngrams.py and engine/prediction.js
 GAMMA_FLOOR = 1e-3  # keep in sync with build-ngrams.py
 CLAUSE_END = set('.!?…')
 HOLDOUT_MOD = 100  # keep in sync with build-ngrams.py / eval-prediction.mjs

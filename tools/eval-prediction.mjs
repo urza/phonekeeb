@@ -25,7 +25,7 @@ import { createInterface } from 'node:readline';
 import { createGunzip } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Predictor, matchKey } from '../prediction.js';
+import { Predictor, matchKey } from '../engine/index.js';
 import {
   WORDS as LISTS, WORDS_EXT as LISTS_EXT, BIGRAMS as BIGRAMS_MAP,
   TRIGRAMS as TRIGRAMS_MAP, MINI_LM, attachNeuralModels, WORDS_DIR,

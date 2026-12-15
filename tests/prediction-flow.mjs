@@ -123,8 +123,8 @@ check('next-word tap replaces following word', got === 'help me ', JSON.stringif
 // Czech: predictor must match stripped keys. Check in-page directly so
 // the test does not depend on Czech letter positions in the layout.
 const csChips = await page.evaluate(async () => {
-  const { Predictor, stripDiacritics } = await import('./prediction.js');
-  const { WORDS } = await import('./words-cs.js');
+  const { Predictor, stripDiacritics } = await import('./engine/index.js');
+  const { WORDS } = await import('./engine/data/words-cs.js');
   const p = new Predictor([{ id: 'cs', words: WORDS }]);
   return { strip: stripDiacritics('řekl'), top: p.predict('rek', 5) };
 });
@@ -149,9 +149,9 @@ check('trigram tables loaded lazily', triLoaded);
 // code (the ~13% steps are the designed precision), so their order
 // may fall either way.
 const tri = await page.evaluate(async () => {
-  const { Predictor } = await import('./prediction.js');
-  const { WORDS } = await import('./words-cs.js');
-  const { TRIGRAMS } = await import('./trigrams-cs.js');
+  const { Predictor } = await import('./engine/index.js');
+  const { WORDS } = await import('./engine/data/words-cs.js');
+  const { TRIGRAMS } = await import('./engine/data/trigrams-cs.js');
   const p = new Predictor([{ id: 'cs', words: WORDS, trigrams: TRIGRAMS }]);
   return p.predict('', 5, { prev: 'se', prev2: 'co' });
 });
@@ -343,12 +343,11 @@ try {
 check('neural LM models loaded lazily', lmLoaded);
 
 const csNeural = await page.evaluate(async () => {
-  const [{ Predictor }, { loadMiniLM }, { WORDS }, { WORDS_EXT }, { BIGRAMS }] = await Promise.all([
-    import('./prediction.js'),
-    import('./mini-lm.js'),
-    import('./words-cs.js'),
-    import('./words-ext-cs.js'),
-    import('./bigrams-cs.js'),
+  const [{ Predictor, loadMiniLM }, { WORDS }, { WORDS_EXT }, { BIGRAMS }] = await Promise.all([
+    import('./engine/index.js'),
+    import('./engine/data/words-cs.js'),
+    import('./engine/data/words-ext-cs.js'),
+    import('./engine/data/bigrams-cs.js'),
   ]);
   const p = new Predictor([{ id: 'cs', words: WORDS, bigrams: BIGRAMS }]);
   p.addWords('cs', WORDS_EXT);
@@ -360,7 +359,10 @@ const csNeural = await page.evaluate(async () => {
   };
   const before = p.predict('zapla', 6, ctx);
   const v = document.getElementById('hud')?.textContent.match(/\bb(\d+)\b/)?.[1] ?? '';
-  const lm = await loadMiniLM(v ? `./lm-cs.bin?v=${v}` : './lm-cs.bin', { lang: 'cs' });
+  const lm = await loadMiniLM(
+    v ? `./engine/data/lm-cs.bin?v=${v}` : './engine/data/lm-cs.bin',
+    { lang: 'cs' },
+  );
   p.setNeuralModel('cs', lm);
   const after = p.predict('zapla', 6, ctx);
   return { before, after };
