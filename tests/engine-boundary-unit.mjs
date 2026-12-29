@@ -97,6 +97,7 @@ const expectedExports = [
   'matchKey',
   'applyPrefixCase',
   'withinOneEdit',
+  'prefixEditKind',
   'withinOneEditPrefix',
   'defaultTypoScorer',
   'isValidWord',

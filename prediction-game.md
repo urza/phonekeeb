@@ -383,3 +383,25 @@ Miss, exposing a combination of typo-layer scope and context blind spots:
   tables, so even if `words-ext` entered the typo pass, flat
   `EDIT_PENALTY` plus unigram backoff would still rank all five core
   `aw*` words ahead of `awkward` (12124).
+
+### Resolution (2026-12-29, b52)
+
+Two targeted changes in `engine/prediction.js` solve case 17 in both
+neural and n-gram-only modes:
+
+1. **Dead-end 3-letter extension typo probe.** When a 3-letter prefix
+   has zero exact completions (`topExact.length === 0`), `Predictor`
+   probes `extSymDel.get(p)` and the two adjacent-swap `extThree`
+   buckets (`p[0]+p[2]+p[1]` and `p[1]+p[0]+p[2]`), plus shared and
+   1-sighting learned extension words.
+2. **Differentiated edit-type weights (`prefixEditKind`).** Adjacent
+   swaps on 3+ letters score `0.008`, substitutions, skipped letters,
+   and 2-letter swaps stay `0.005`, 4+-letter extra-character deletions
+   score `0.0025`, and 3-letter extra-character deletions score `0.001`.
+
+Replayed with `node tools/eval-game.mjs` (16 cases):
+
+```
+Neural LM on:   #17 "Well this is akw" -> always | awkward | awesome | awful | away | akw  (HIT at rank 2, 11/16)
+N-gram only:    #17 "Well this is akw" -> always | away | awkward | awful | aw | akw       (HIT at rank 3, 9/16)
+```

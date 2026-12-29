@@ -1211,60 +1211,63 @@ internal static class StringFolding
         return $"{MatchKey(key[..cut])} {MatchKey(key[(cut + 1)..])}";
     }
 
-    public static bool WithinOneEditPrefix(string key, string p, bool allowSwap = true, int minExtraDelLen = 2)
+    public enum EditKind { None, Swap, Sub, Skip, Extra }
+
+    public static EditKind PrefixEditKind(string key, string p, bool allowSwap = true, int minExtraDelLen = 2)
     {
         int n = p.Length;
-        if (key.Length >= n)
-        {
-            int i = 0;
-            while (i < n && key[i] == p[i]) i++;
-            if (i < n)
-            {
-                bool subOk = true;
-                for (int j = i + 1; j < n; j++)
-                {
-                    if (key[j] != p[j]) { subOk = false; break; }
-                }
-                if (subOk) return true;
+        if (n == 0) return EditKind.None;
+        int kLen = key.Length;
+        int minLen = kLen < n ? kLen : n;
+        int i = 0;
+        while (i < minLen && key[i] == p[i]) i++;
+        if (i == n) return EditKind.None;
 
-                if (allowSwap && i + 1 < n && key[i] == p[i + 1] && key[i + 1] == p[i])
+        if (kLen >= n)
+        {
+            if (allowSwap && i + 1 < n && key[i] == p[i + 1] && key[i + 1] == p[i])
+            {
+                bool swapOk = true;
+                for (int j = i + 2; j < n; j++)
                 {
-                    bool swapOk = true;
-                    for (int j = i + 2; j < n; j++)
-                    {
-                        if (key[j] != p[j]) { swapOk = false; break; }
-                    }
-                    if (swapOk) return true;
+                    if (key[j] != p[j]) { swapOk = false; break; }
                 }
+                if (swapOk) return EditKind.Swap;
             }
+
+            bool subOk = true;
+            for (int j = i + 1; j < n; j++)
+            {
+                if (key[j] != p[j]) { subOk = false; break; }
+            }
+            if (subOk) return EditKind.Sub;
         }
 
-        if (key.Length >= n + 1)
+        if (kLen >= n + 1)
         {
-            int i = 0;
-            while (i < n && key[i] == p[i]) i++;
-            bool ok = true;
+            bool skipOk = true;
             for (int j = i; j < n; j++)
             {
-                if (key[j + 1] != p[j]) { ok = false; break; }
+                if (key[j + 1] != p[j]) { skipOk = false; break; }
             }
-            if (ok) return true;
+            if (skipOk) return EditKind.Skip;
         }
 
-        if (n >= minExtraDelLen && key.Length >= n - 1)
+        if (n >= minExtraDelLen && kLen >= n - 1)
         {
-            int i = 0;
-            while (i < n - 1 && key[i] == p[i]) i++;
-            bool ok = true;
+            bool extraOk = true;
             for (int j = i; j < n - 1; j++)
             {
-                if (key[j] != p[j + 1]) { ok = false; break; }
+                if (key[j] != p[j + 1]) { extraOk = false; break; }
             }
-            if (ok) return true;
+            if (extraOk) return EditKind.Extra;
         }
 
-        return false;
+        return EditKind.None;
     }
+
+    public static bool WithinOneEditPrefix(string key, string p, bool allowSwap = true, int minExtraDelLen = 2) =>
+        PrefixEditKind(key, p, allowSwap, minExtraDelLen) != EditKind.None;
 
     private static bool IsUnicodeLetter(Rune r) =>
         Rune.GetUnicodeCategory(r) is
@@ -3253,6 +3256,10 @@ internal sealed class PredictorEngine
     private const double SamePath = 0.4;
     private const int TypoSlots = 2;
     private const double EditPenalty = 0.005;
+    private const double EditPenaltySwap = 0.008;
+    private const double EditPenaltyExtra = 0.0025;
+    private const double EditPenaltyExtraShort = 0.001;
+    private const double MaxEditPenalty = 0.008;
     private const int LangWindow = 8;
     private const double LangSwitchP = 0.05;
     private const double CognateMargin = 1.2;
@@ -3670,9 +3677,13 @@ internal sealed class PredictorEngine
     private static double TypoMult(string candidateKey, string typedPrefix)
     {
         if (typedPrefix.Length < 2) return 0.0;
-        return StringFolding.WithinOneEditPrefix(candidateKey, typedPrefix, allowSwap: true, minExtraDelLen: 3)
-            ? EditPenalty
-            : 0.0;
+        return StringFolding.PrefixEditKind(candidateKey, typedPrefix, allowSwap: true, minExtraDelLen: 3) switch
+        {
+            StringFolding.EditKind.Swap => typedPrefix.Length >= 3 ? EditPenaltySwap : EditPenalty,
+            StringFolding.EditKind.Extra => typedPrefix.Length == 3 ? EditPenaltyExtraShort : EditPenaltyExtra,
+            StringFolding.EditKind.Sub or StringFolding.EditKind.Skip => EditPenalty,
+            _ => 0.0,
+        };
     }
 
     private readonly record struct TopItem(double Score, string Word, bool IsTypo);
@@ -4241,8 +4252,10 @@ internal sealed class PredictorEngine
             }
         }
 
-        // SymSpell 1-delete + 4-prefix extension typo lookup for prefixes of length >= 4.
-        if (p.Length >= 4)
+        // SymSpell 1-delete + 4-prefix extension typo lookup for prefixes of length >= 4,
+        // plus dead-end 3-letter probe (extSymDel + swapped extThree) when topExact is empty.
+        bool isShortExtTypo = p.Length == 3 && topExact.Count == 0;
+        if (p.Length >= 4 || isShortExtTypo)
         {
             int pLen = p.Length;
             var shBuckets = new List<List<VocabEntry>?>(2) { _assets.SharedExtByFirst.GetValueOrDefault(p[0]) };
@@ -4301,14 +4314,68 @@ internal sealed class PredictorEngine
                 }
             }
 
-            string p4 = p[..4];
-            string[] delKeys =
-            [
-                p[..3],
-                p.Substring(1, 3),
-                $"{p[0]}{p.Substring(2, 2)}",
-                $"{p[..2]}{p[3]}",
-            ];
+            if (pLen < 4 && _personalExactExtEntries.Count > 0)
+            {
+                for (int i = 0; i < _personalExactExtEntries.Count; i++)
+                {
+                    var e = _personalExactExtEntries[i];
+                    if (e.Key.StartsWith(p, StringComparison.Ordinal)) continue;
+                    string casedWord = _pinnedCase.GetValueOrDefault(e.Word, e.Word);
+                    string outWord = StringFolding.ApplyPrefixCase(casedWord, prefix);
+                    if (blocked is not null && (blocked.Contains(e.Word) || blocked.Contains(casedWord) || blocked.Contains(outWord)))
+                        continue;
+
+                    double mult = TypoMult(e.Key, p);
+                    if (mult <= 0.0) continue;
+
+                    double baseScore = 0.0;
+                    for (int j = 0; j < 2; j++)
+                    {
+                        double uni = e.GetP(j);
+                        var bi = succ[j];
+                        var tri = succ2[j];
+                        double biBackoff = (bi is not null ? bi.Gamma : (biKnown ? StaticAssets.CtxMiss : 1.0)) * uni;
+                        if (bi is not null && biBackoff > 0.0)
+                            biBackoff = (bi.QMin * biBackoff) / (bi.QMin + biBackoff);
+                        bool hasBi = bi is not null && bi.P.TryGetValue(e.Word, out _);
+                        double biHit = hasBi ? bi!.P[e.Word] : 0.0;
+                        bool hasTri = tri is not null && tri.P.TryGetValue(e.Word, out _);
+                        double triHit = hasTri ? tri!.P[e.Word] : 0.0;
+                        double biLevel = hasBi ? biHit : biBackoff;
+                        double pNgram = hasTri ? triHit : (tri is not null ? tri.Gamma : (triKnown ? StaticAssets.CtxMiss : 1.0)) * biLevel;
+
+                        if (hasNeural)
+                            baseScore += prior[j] * MixWithNeural(j, pNgram, uni, e.GetRank(j), hasBi || hasTri);
+                        else
+                            baseScore += prior[j] * pNgram;
+                    }
+
+                    if (pers is not null)
+                    {
+                        double persP = EvalPersonalProb(casedWord, e);
+                        baseScore = (1.0 - pWeight) * baseScore + pWeight * persP;
+                    }
+                    double score = mult * baseScore;
+                    if (score > 0.0)
+                    {
+                        totalScore += score;
+                        if (topTypo.Count < bufCap || score > topTypo[bufCap - 1].Score)
+                            InsertTopK(topTypo, bufCap, score, outWord, true);
+                    }
+                }
+            }
+
+            string p4 = pLen >= 4 ? p[..4] : "";
+            string[] delKeys = pLen >= 4
+                ? [
+                    p[..3],
+                    p.Substring(1, 3),
+                    $"{p[0]}{p.Substring(2, 2)}",
+                    $"{p[..2]}{p[3]}",
+                ]
+                : [p];
+            string swap3A = pLen == 3 ? $"{p[0]}{p[2]}{p[1]}" : "";
+            string swap3B = pLen == 3 ? $"{p[1]}{p[0]}{p[2]}" : "";
 
             for (int j = 0; j < 2; j++)
             {
@@ -4362,7 +4429,7 @@ internal sealed class PredictorEngine
                             baseS = lpPers * pNgram;
                         }
 
-                        if (!inNeural && topTypo.Count >= bufCap && EditPenalty * baseS <= topTypo[bufCap - 1].Score)
+                        if (!inNeural && topTypo.Count >= bufCap && MaxEditPenalty * baseS <= topTypo[bufCap - 1].Score)
                         {
                             if (lang.ExtSorted) break;
                             continue;
@@ -4389,6 +4456,11 @@ internal sealed class PredictorEngine
                 if (pLen >= 5) CheckExtBucket(lang.ExtFour.GetValueOrDefault(p4), lang.ExtWords.Count);
                 for (int d = 0; d < delKeys.Length; d++)
                     CheckExtBucket(lang.ExtSymDel.GetValueOrDefault(delKeys[d]), StaticAssets.ExtTypoCap);
+                if (pLen == 3)
+                {
+                    if (swap3A != p) CheckExtBucket(lang.ExtThree.GetValueOrDefault(swap3A), StaticAssets.ExtTypoCap);
+                    if (swap3B != p && swap3B != swap3A) CheckExtBucket(lang.ExtThree.GetValueOrDefault(swap3B), StaticAssets.ExtTypoCap);
+                }
             }
         }
 

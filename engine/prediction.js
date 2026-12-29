@@ -92,7 +92,11 @@ const TYPO_SLOTS = 2; // strip slots one-edit hypotheses may take when
 //   edit away (a, all, my for "am") crowd out real completions
 //   (cause B). A fully mistyped word still fills the strip: capped
 //   entries return when exact candidates run out.
-const EDIT_PENALTY = 0.005; // per-edit multiplier for typo hypotheses
+const EDIT_PENALTY = 0.005; // base per-edit multiplier for sub, skip, and 2-char swap hypotheses
+const EDIT_PENALTY_SWAP = 0.008; // higher weight for 3+-char adjacent swaps (all typed letters kept)
+const EDIT_PENALTY_EXTRA = 0.0025; // lower weight for 4+-char extra-char delete (drops a typed letter)
+const EDIT_PENALTY_EXTRA_SHORT = 0.001; // strongest discount for 3-char extra-char delete (drops 1/3 of input)
+const MAX_EDIT_PENALTY = Math.max(EDIT_PENALTY, EDIT_PENALTY_SWAP, EDIT_PENALTY_EXTRA, EDIT_PENALTY_EXTRA_SHORT);
 const QUANT_K = 8; // count codes decode as exp(code / QUANT_K); keep in
 //                    sync with tools/build-ngrams.py
 const LANG_WINDOW = 8; // context words the sticky HMM language posterior reads
@@ -793,54 +797,81 @@ export class PersonalModel {
   }
 }
 
+// Classify a one-edit prefix typo between candidate key and typed prefix p
+// without allocating substrings. Exact prefixes return null. Priority order
+// checks 'swap' and 'sub' (mutually exclusive) before 'skip' and 'extra',
+// so multi-interpretation pairs like ("awkward", "akw") classify as 'swap'
+// rather than 'skip' or 'extra'.
+export function prefixEditKind(key, p, allowSwap = true, minExtraDelLen = 2) {
+  const n = p.length;
+  if (!n) return null;
+  const kLen = key.length;
+  const minLen = kLen < n ? kLen : n;
+  let i = 0;
+  while (i < minLen && key[i] === p[i]) i++;
+  if (i === n) return null; // exact prefix, not a typo
+
+  if (kLen >= n) {
+    if (allowSwap && i + 1 < n && key[i] === p[i + 1] && key[i + 1] === p[i]) {
+      let swapOk = true;
+      for (let j = i + 2; j < n; j++) {
+        if (key[j] !== p[j]) { swapOk = false; break; }
+      }
+      if (swapOk) return 'swap'; // adjacent swap at (i, i + 1)
+    }
+    let subOk = true;
+    for (let j = i + 1; j < n; j++) {
+      if (key[j] !== p[j]) { subOk = false; break; }
+    }
+    if (subOk) return 'sub'; // substitution at i
+  }
+
+  if (kLen >= n + 1) {
+    let skipOk = true; // p skipped key[i]
+    for (let j = i; j < n; j++) {
+      if (key[j + 1] !== p[j]) { skipOk = false; break; }
+    }
+    if (skipOk) return 'skip';
+  }
+
+  if (n >= minExtraDelLen && kLen >= n - 1) {
+    let extraOk = true; // p has one extra char at i
+    for (let j = i; j < n - 1; j++) {
+      if (key[j] !== p[j + 1]) { extraOk = false; break; }
+    }
+    if (extraOk) return 'extra';
+  }
+
+  return null;
+}
+
 // Is some prefix of key within one edit (substitution, adjacent 2-char
 // swap, missing char, or extra char in p) of the typed prefix p? Exact
 // prefixes are handled separately, so equality never reaches this.
 export function withinOneEditPrefix(key, p, allowSwap = true, minExtraDelLen = 2) {
-  const n = p.length;
-  if (key.length >= n) {
-    let i = 0;
-    while (i < n && key[i] === p[i]) i++;
-    if (i < n) {
-      let subOk = true;
-      for (let j = i + 1; j < n; j++) {
-        if (key[j] !== p[j]) { subOk = false; break; }
-      }
-      if (subOk) return true; // substitution at i
-      if (allowSwap && i + 1 < n && key[i] === p[i + 1] && key[i + 1] === p[i]) {
-        let swapOk = true;
-        for (let j = i + 2; j < n; j++) {
-          if (key[j] !== p[j]) { swapOk = false; break; }
-        }
-        if (swapOk) return true; // adjacent swap at (i, i + 1)
-      }
-    }
-  }
-  if (key.length >= n + 1) {
-    let i = 0;
-    while (i < n && key[i] === p[i]) i++;
-    let ok = true; // p skipped key[i]
-    for (let j = i; j < n; j++) if (key[j + 1] !== p[j]) { ok = false; break; }
-    if (ok) return true;
-  }
-  if (n >= minExtraDelLen && key.length >= n - 1) {
-    let i = 0;
-    while (i < n - 1 && key[i] === p[i]) i++;
-    let ok = true; // p has one extra char at i
-    for (let j = i; j < n - 1; j++) if (key[j] !== p[j + 1]) { ok = false; break; }
-    if (ok) return true;
-  }
-  return false;
+  return prefixEditKind(key, p, allowSwap, minExtraDelLen) !== null;
 }
 
-// Default input-method-agnostic typo channel scorer: returns EDIT_PENALTY
-// when candidateKey is within one prefix edit of typedPrefix, else 0.
+function scorePrefixEdit(candidateKey, typedPrefix, allowSwap, minExtraDelLen) {
+  const kind = prefixEditKind(candidateKey, typedPrefix, allowSwap, minExtraDelLen);
+  if (!kind) return 0;
+  if (kind === 'swap') return typedPrefix.length >= 3 ? EDIT_PENALTY_SWAP : EDIT_PENALTY;
+  if (kind === 'extra') return typedPrefix.length === 3 ? EDIT_PENALTY_EXTRA_SHORT : EDIT_PENALTY_EXTRA;
+  return EDIT_PENALTY;
+}
+
+// Default input-method-agnostic typo channel scorer: returns an edit-type
+// weighted multiplier when candidateKey is within one prefix edit of
+// typedPrefix, else 0. Adjacent swaps keep all typed letters and score above
+// substitutions/skips, while 3-letter extra-char deletions discount below
+// them so dropping one of three typed letters cannot drown true swaps with
+// unigram giants ("akw" -> "awkward" vs "away"/"awful").
 // Callers (e.g. an 8pen geometry model or a desktop QWERTY neighbor model)
 // can inject a custom `(candidateKey, typedPrefix, candidateWord) => mult`
 // via `new Predictor(sources, { typoScorer })`.
 export function defaultTypoScorer(candidateKey, typedPrefix) {
   if (typedPrefix.length < 2) return 0;
-  return withinOneEditPrefix(candidateKey, typedPrefix, true, 3) ? EDIT_PENALTY : 0;
+  return scorePrefixEdit(candidateKey, typedPrefix, true, 3);
 }
 
 // Decode one packed successor table entry ("T|g succ|c succ|c ...")
@@ -966,6 +997,7 @@ export class Predictor {
     this.typoScorer = options.typoScorer ?? null;
     this.extTypoCap = options.extTypoCap ?? EXT_TYPO_CAP;
     this.extTypoMinLen = options.extTypoMinLen ?? 4;
+    this.extTypoShortMaxExact = options.extTypoShortMaxExact ?? 0;
     this.extTypoKeepFirst = options.extTypoKeepFirst ?? true;
     this.allowSplit = options.allowSplit ?? true;
     this.splitPenalty = options.splitPenalty ?? SPLIT_PENALTY;
@@ -1581,9 +1613,7 @@ export class Predictor {
       return this.typoScorer(candidateKey, typedPrefix, candidateWord) || 0;
     }
     if (typedPrefix.length < this.minTypoLen) return 0;
-    return withinOneEditPrefix(candidateKey, typedPrefix, this.allowSwap, this.minExtraDelLen)
-      ? EDIT_PENALTY
-      : 0;
+    return scorePrefixEdit(candidateKey, typedPrefix, this.allowSwap, this.minExtraDelLen);
   }
 
   // Sticky K-state HMM language posterior over the recent words, with
@@ -2152,12 +2182,16 @@ export class Predictor {
     }
 
     // Fast SymSpell 1-delete + 4-prefix extension typo lookup for prefixes of
-    // length >= extTypoMinLen (default 4). Touches only the narrow 4-letter
-    // bucket (for slips at index >= 4 across all ext words) plus four capped
-    // 3-letter delete buckets (<= 20 entries each for slips in indices 0..3)
-    // and shared bilingual ext entries starting with p[0] / p[1].
-    if (this.extTypoCap > 0 && p && p.length >= this.extTypoMinLen) {
-      const pLen = p.length;
+    // length >= extTypoMinLen (default 4), plus a dead-end 3-letter probe when
+    // exact completions are absent (or <= extTypoShortMaxExact). On 4+ letters
+    // it checks the narrow 4-letter bucket (for slips at index >= 4) and four
+    // capped 3-letter delete buckets (<= 20 entries each). On dead-end 3-letter
+    // prefixes (e.g. "akw") it checks extSymDel.get(p) plus the two adjacent
+    // swap extThree buckets ("awk", "kaw") and sharedExtByFirst.
+    const extTypoLen = p ? p.length : 0;
+    const isShortExtTypo = extTypoLen === 3 && topExact.length <= this.extTypoShortMaxExact;
+    if (this.extTypoCap > 0 && extTypoLen >= 3 && (extTypoLen >= this.extTypoMinLen || isShortExtTypo)) {
+      const pLen = extTypoLen;
       const shBuckets = [this.sharedExtByFirst.get(p[0])];
       if (!this.extTypoKeepFirst || pLen >= 2) {
         const b1 = p[1] !== p[0] ? this.sharedExtByFirst.get(p[1]) : null;
@@ -2208,13 +2242,63 @@ export class Predictor {
         }
       }
 
-      const p4 = p.slice(0, 4);
-      const delKeys = [
-        p.slice(0, 3),
-        p.slice(1, 4),
-        p[0] + p.slice(2, 4),
-        p.slice(0, 2) + p[3],
-      ];
+      // 1-sighting learned ext words are shadowed out of lang.extWords; when
+      // the dead-end 3-letter probe fires below extTypoMinLen, check them too
+      // so learning an ext word once cannot drop its 3-letter typo recovery.
+      if (pLen < this.extTypoMinLen && this.personalExactExtEntries.length) {
+        for (let i = 0; i < this.personalExactExtEntries.length; i++) {
+          const e = this.personalExactExtEntries[i];
+          if (e.key.startsWith(p)) continue;
+          const casedWord = this.pinnedCase.get(e.word) ?? e.word;
+          const outWord = applyPrefixCase(casedWord, prefix);
+          if (blocked?.has(e.word) || blocked?.has(casedWord) || blocked?.has(outWord)) continue;
+          const mult = this.typoMult(e.key, p, e.word);
+          if (mult <= 0) continue;
+          let base = 0;
+          for (let j = 0; j < this.langs.length; j++) {
+            const lang = this.langs[j];
+            const lid = lang.id;
+            const uni = e.p[lid] ?? 0;
+            const bi = succ[j];
+            const tri = succ2[j];
+            let biBackoff = (bi ? bi.gamma : (biKnown ? CTX_MISS : 1)) * uni;
+            if (this.useQMin && bi && biBackoff > 0) biBackoff = (bi.qMin * biBackoff) / (bi.qMin + biBackoff);
+            const biHit = bi?.p.get(e.word);
+            const triHit = tri?.p.get(e.word);
+            const biLevel = biHit ?? biBackoff;
+            const pNgram = triHit ?? (tri ? tri.gamma : (triKnown ? CTX_MISS : 1)) * biLevel;
+            if (hasNeural) {
+              const nRank = e.rank?.[lid] ?? -1;
+              base += prior[lid] * mixWithNeural(j, pNgram, uni, nRank, biHit !== undefined || triHit !== undefined);
+            } else {
+              base += prior[lid] * pNgram;
+            }
+          }
+          if (pers) {
+            const persP = evalPersonalProb(casedWord, e.p);
+            base = (1 - pWeight) * base + pWeight * persP;
+          }
+          const score = mult * base;
+          if (score > 0) {
+            totalScore += score;
+            if (topTypo.length < bufCap || score > topTypo[bufCap - 1][0]) {
+              insertTopK(topTypo, bufCap, score, outWord, true);
+            }
+          }
+        }
+      }
+
+      const p4 = pLen >= 4 ? p.slice(0, 4) : '';
+      const delKeys = pLen >= 4
+        ? [
+          p.slice(0, 3),
+          p.slice(1, 4),
+          p[0] + p.slice(2, 4),
+          p.slice(0, 2) + p[3],
+        ]
+        : [p];
+      const swap3A = pLen === 3 ? p[0] + p[2] + p[1] : '';
+      const swap3B = pLen === 3 ? p[1] + p[0] + p[2] : '';
       for (let j = 0; j < this.langs.length; j++) {
         const lang = this.langs[j];
         if (!lang.extWords.length) continue;
@@ -2262,7 +2346,7 @@ export class Predictor {
             } else {
               baseS = lpPers * pNgram;
             }
-            if (!inNeural && topTypo.length >= bufCap && EDIT_PENALTY * baseS <= topTypo[bufCap - 1][0] && !this.typoScorer) {
+            if (!inNeural && topTypo.length >= bufCap && MAX_EDIT_PENALTY * baseS <= topTypo[bufCap - 1][0] && !this.typoScorer) {
               if (lang.extSorted) break;
               continue;
             }
@@ -2287,6 +2371,10 @@ export class Predictor {
         if (pLen >= 5) checkExtBucket(lang.extFour.get(p4), lang.extWords.length);
         for (let d = 0; d < delKeys.length; d++) {
           checkExtBucket(lang.extSymDel.get(delKeys[d]), this.extTypoCap);
+        }
+        if (pLen === 3) {
+          if (swap3A !== p) checkExtBucket(lang.extThree.get(swap3A), this.extTypoCap);
+          if (swap3B !== p && swap3B !== swap3A) checkExtBucket(lang.extThree.get(swap3B), this.extTypoCap);
         }
       }
     }

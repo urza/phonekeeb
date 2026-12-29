@@ -307,21 +307,34 @@ weight to the glide targets the language model expects next.
   "dont" offers "don't", and gesture-typed "jeli" or "chceteli" matches
   "je-li" or "chcete-li". One mechanism serves all three. The display
   keeps the real spelling.
-- Typo tolerance and missing-space splits (upgraded 2026-11-30):
+- Typo tolerance and missing-space splits (upgraded 2026-11-30,
+  tuned 2026-12-29):
   prefixes within one edit (substitution, adjacent 2-letter swap,
   missing letter, or extra letter on 3+ typed letters; 2+ typed letters
-  overall) admit core-vocabulary candidates at a `0.005` multiplier via
-  a pluggable `options.typoScorer` hook (`defaultTypoScorer` /
+  overall) admit core-vocabulary candidates through the pluggable
+  `options.typoScorer` hook (`defaultTypoScorer`, `prefixEditKind`, and
   `withinOneEditPrefix` exported from `engine/index.js`, keeping
-  `engine/prediction.js` DOM-free and input-method agnostic). Blocking 2-letter
+  `engine/prediction.js` DOM-free and input-method agnostic).
+  `prefixEditKind()` classifies non-exact prefixes in priority order
+  (`swap` and `sub` before `skip` before `extra`). `defaultTypoScorer()`
+  applies differentiated edit weights: `0.008` for 3+-letter adjacent
+  swaps (all typed letters stay intact), `0.005` for substitutions,
+  skipped letters, and 2-letter swaps, `0.0025` for 4+-letter
+  extra-character deletions, and `0.001` for 3-letter extra-character
+  deletions (dropping one of three typed letters). Blocking 2-letter
   to 1-letter extra-character deletions (`minExtraDelLen = 3`) prevents
   "am" from admitting "a" while preserving 2-letter substitution and
   swap repairs ("teh" -> "the", "dorby" -> "dobrý"). On prefixes of 4+
-  letters, `Predictor` also queries its 4-letter extension buckets and
+  letters, `Predictor` queries its 4-letter extension buckets and
   3-letter SymSpell delete buckets (`EXT_TYPO_CAP = 60000`, keeping the
   first letter or initial adjacent swap) so extension typos such as
   "playlsit" -> "playlist" and "algorimtus" -> "algoritmus" recover in
-  sub-millisecond time. When a 4 to 18 letter prefix has zero exact
+  sub-millisecond time. On dead-end 3-letter prefixes with zero exact
+  completions (`topExact.length === 0`), `Predictor` probes
+  `extSymDel.get(p)`, the two adjacent-swap `extThree` buckets
+  (`p[0]+p[2]+p[1]` and `p[1]+p[0]+p[2]`), shared bilingual extension
+  words, and 1-sighting learned extension words so typos such as
+  "Well this is akw" -> "awkward" recover cleanly. When a 4 to 18 letter prefix has zero exact
   completions (or at most 2 weak ones below `2e-5`), `Predictor` scores
   two-word missing-space splits across cuts `2..len-2` using
   `0.004 * sqrt(P(w1 | ctx) * P(w2 | w1))` ("thecat" -> "the cat",
@@ -409,15 +422,14 @@ weight to the glide targets the language model expects next.
   `<unk>` state is never cached.
 - Measured on held-out subtitles (`tools/eval-prediction.mjs`, 400 MiB
   corpus prefix, mixed model, trigram, extension, and neural models on,
-  2026-12-10): core-pair hit@3 is next-word 41.5% EN / 39.1% CS,
-  two-letter prefix 90.5% EN / 87.6% CS, corrupted prefix 59.6% EN /
-  55.0% CS; all-token Keystroke Savings (`KSS@6`) reaches 57.3% EN /
-  49.1% CS (`+5.25pp` EN and `+7.03pp` CS over the Stage 3 n-gram-only
-  baseline of 52.0% EN / 42.1% CS, `97.64%` EN and `94.86%` CS held-out
-  token coverage), and the 16-case Prediction Game rises from `8/16` to
-  `10/16` (solving both `#9 zaplavat` and `#10 kuře`). With `"Neural LM"`
-  switched off, the engine falls back to the exact Stage 3 n-gram
-  scores (`52.0%` EN / `42.1%` CS `KSS@6`).
+  re-verified 2026-12-29): core-pair hit@3 is next-word 41.5% EN / 39.1% CS,
+  two-letter prefix 90.5% EN / 87.5% CS, corrupted prefix 59.5% EN /
+  54.6% CS; all-token Keystroke Savings (`KSS@6`) reaches 57.30% EN /
+  49.15% CS (`97.64%` EN and `94.86%` CS held-out token coverage), and
+  the 16-case Prediction Game reaches `11/16` (solving `#9 zaplavat`,
+  `#10 kuře`, and `#17 awkward` at rank 2). With `"Neural LM"`
+  switched off, the engine scores `52.07%` EN / `42.10%` CS `KSS@6`
+  and `9/16` on the Prediction Game (`#17 awkward` at rank 3).
 - The prediction prefix is the run of letters, in-word apostrophes, and
   internal word hyphens (`je-li`) just before the caret, derived from
   the text on every change. So punctuation ends the word, an apostrophe
@@ -1164,7 +1176,7 @@ Tuned constants, one place to read them all:
 | Backoff weight scale | 0.5 x stored gamma at decode time; bigram backoff clamped via `(qMin * rawBi) / (qMin + rawBi)` |
 | Context-miss discount | 0.15 x next level, only where no stored gamma exists: another language knows the context, or a legacy v2 table |
 | Personal-model backoff | 0.4 x personal unigram on a personal bigram miss |
-| Typo edit penalty | 0.005 per edit (`options.typoScorer`), one edit max (substitution, adjacent swap, missing char, or extra char on `3+` letters), prefix `2+` on core words and `4+` on top `60000` ext words via 3-char SymSpell delete (`EXT_SYM_BUCKET_CAP = 20`) + `extFour` |
+| Typo edit penalty | edit-type weighted (`options.typoScorer` / `defaultTypoScorer` over `prefixEditKind`): `0.008` for `3+`-char adjacent swap, `0.005` for sub, skip, or 2-char swap, `0.0025` for `4+`-char extra-char delete, `0.001` for 3-char extra-char delete (`minExtraDelLen = 3`); prefix `2+` on core words, `4+` on top `60000` ext words via 3-char SymSpell delete (`EXT_SYM_BUCKET_CAP = 20`) + `extFour`, plus dead-end 3-char ext probe (`topExact.length === 0`) via `extSymDel` + swapped `extThree` buckets |
 | Missing-space split | prefix `4..18` chars when `topExact` is empty or `<= 2` items below `2e-5`; cuts `2..len-2`, score `0.004 * sqrt(P(w1\|ctx) * P(w2\|w1))`, unigram floor `2e-6` en / `8e-7` cs |
 | Typo strip slots | at most 2 while exact-prefix candidates exist; capped entries refill a short strip |
 | Extension vocabulary | 75000 en (3000 + 72000) / 400000 cs (3000 + 397000) combined forms; Harper v3.3.0 (en, Title cap 10k) and LibreOffice hunspell cs_CZ 25.2 (cs, Title cap 15k + 20x accent guard + CS_COLLOQ + -li clitics); core sum scaled to 1e9 |

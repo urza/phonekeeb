@@ -25,7 +25,7 @@ The host owns persistence (for example `localStorage`, `IndexedDB`, `chrome.stor
 - `predictor.setNeuralModel(langId, miniLm, options)` / `predictor.clearNeuralModels()`: Attach or drop `MiniLM` instances.
 - `predictor.prefetchContext(context)`: Advance incremental neural KV and conv state ahead of the first keystroke of a word.
 - `predictor.setPersonal(personalModel, options)`: Bind a `PersonalModel` (using `options.weight`, else `personalModel.weight` when present, else `0.3`) for count blending, custom vocabulary enrollment, pinned casing, block-list filtering, cross-language unigram backoff damping on 0-to-1-letter prefixes, and unaccented Czech twin suppression.
-- String and edit helpers: `stripDiacritics`, `matchKey`, `applyPrefixCase`, `withinOneEdit`, `withinOneEditPrefix`, `defaultTypoScorer`.
+- String and edit helpers: `stripDiacritics`, `matchKey`, `applyPrefixCase`, `withinOneEdit`, `prefixEditKind`, `withinOneEditPrefix`, `defaultTypoScorer`.
 
 ### Neural Language Model (`engine/mini-lm.js`)
 - `loadMiniLM(source, options)`: Load an `MLM1` binary (raw or gzip-compressed URL, `Response`, `ArrayBuffer`, or `Uint8Array`) via `DecompressionStream('gzip')` and return a `MiniLM` instance.

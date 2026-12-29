@@ -37,20 +37,25 @@ Stage 4 compact word-level `StripedLM` neural models (`mini-lm.js`,
 
 Held-out token coverage on the 400 MiB slice stands at **97.64% EN and
 94.86% CS** (`OOV 2.36%` EN and `OOV 5.14%` CS). All-token Keystroke
-Savings (`KSS@6`) reaches **57.28% EN and 49.07% CS** (`+5.25pp` EN and
-`+7.03pp` CS over Stage 3, 95% bootstrap CIs `[+4.87pp, +5.69pp]` and
-`[+6.52pp, +7.56pp]`, McNemar `p = 2.7e-64` and `1.0e-73`). Incremental
+Savings (`KSS@6`, re-verified 2026-12-29 after b52 short-prefix typo
+polish) reaches **57.30% EN and 49.15% CS** (`52.07%` EN and `42.10%` CS
+n-gram-only). On targeted typo slices (`tools/eval-stage3.mjs`),
+edit-type weighting (`0.008` 3+-char swaps, `0.005` sub/skip/2-char swaps,
+`0.0025` 4+-char extra-char deletes, `0.001` 3-char extra-char deletes)
+and the dead-end 3-letter extension probe lift `swap-prefix` hit@1 by
+`+6.90pp` EN (`72.5% -> 79.4%`) and `+9.20pp` CS (`59.9% -> 69.1%`),
+lift `ext-1edit` hit@1 by `+0.70pp` EN and `+0.70pp` CS, and keep
+per-keystroke latency unchanged (`0.65 ms` mean in-word in Node). Incremental
 KV and causal-conv caching keeps in-word keystrokes at **0.19 ms mean**
 in Chromium (`0.21 ms` in Node) and 1-word commits at **3.27 ms mean**
 in Chromium (`~2.68 ms` neural step, prefetched on `pointerdown`).
 
-Prediction game: **10 of 15** (up from 8 of 15 in Stage 3; KSS `39.6% -> 43.2%`).
-`amazing` rises from rank 5 to rank 1, `are` from rank 3 to rank 2, and
-both Czech semantic cases are now solved locally: case 9 (`zaplavat`
-after "paja se šla vykoupat a zapla") hits at rank 4, and case 10
-(`kuře` after "mam hlad dam si k") hits at rank 5. The LLM that played
-it live scored 8 of the first 11; the local engine now also scores 8 of
-those first 11.
+Prediction game: **11 of 16** (up from 10 of 16 in b51 and 9 of 16
+n-gram-only; KSS `44.5%`). `amazing` sits at rank 1, `are` at rank 2,
+both Czech semantic cases hit locally (`#9 zaplavat` at rank 4 and
+`#10 kuře` at rank 5), and `#17 awkward` ("Well this is akw") now hits
+at rank 2 (rank 3 n-gram-only). The LLM that played the first 11 live
+scored 8 of 11; the local engine matches 8 of those first 11.
 
 ## The five layers, and which ones we have
 
@@ -61,8 +66,8 @@ and the remaining gaps inside each layer are the map.
 
 | Layer | What it does | Our state |
 |---|---|---|
-| 1. Input model | Each input event becomes a distribution over intended letters | Pluggable `typoScorer` hook shipped; default channel is a generic 1-edit + swap string model (gesture/QWERTY spatial channel open) |
-| 2. Candidate generation | Prefix trie plus edits, plus word-boundary nodes | Prefix scan + 1 edit + SymSpell 60k ext typo index + 2-word missing-space split repair (continuous multi-word stream open) |
+| 1. Input model | Each input event becomes a distribution over intended letters | Pluggable `typoScorer` hook shipped; default channel is an edit-type weighted 1-edit + swap string model (`prefixEditKind`, gesture/QWERTY spatial channel open) |
+| 2. Candidate generation | Prefix trie plus edits, plus word-boundary nodes | Prefix scan + 1 edit + SymSpell 60k ext typo index (4+ chars plus dead-end 3-char probe) + 2-word missing-space split repair (continuous multi-word stream open) |
 | 3. Context LM | n-gram over committed words | Dual exact+folded heads, wide pruned bigrams (`15k/25k` heads, `30k/50k` targets, cap 48), unseen-mass gamma + `q_min` upper bounds |
 | 4. Personal layer | Counts from the user's own typing, with decay | **Shipped**: live settled learning, decay, editing, typo queue, `.NET 11` export/hygiene pipeline (`personal-sources-exports/`, `personal-typos/`), offline `PersonalModel` v2 + `StripedLM` builder (`personal-build/`), and local `IndexedDB` `.bin` import |
 | 5. Neural LM mix | Compact word-level neural LM interpolated with n-grams | **Shipped (`mini-lm.js`)**: per-language 6-layer `StripedLM` (`3.48 MiB` EN, `4.98 MiB` CS INT8) mixed as `0.55 * P_neural + 0.45 * P_ngram` with calibrated `<unk>` tail backoff |

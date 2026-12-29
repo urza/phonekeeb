@@ -591,8 +591,10 @@ try {
     // 6. Colliding folded vs exact bigram heads ("we'll" vs "well", "dobré" vs "dobře", plain ASCII "muze")
     { prefix: '', limit: 6, context: { prev: "we'll", recent: ["we'll"], textBefore: "we'll " } },
     { prefix: '', limit: 6, context: { prev: 'muze', prev2: 'to', recent: ['jak', 'to', 'muze'], textBefore: 'jak to muze ' } },
-    // 7. Core 1-edit swap typo ("teh"), 4+-char SymSpell ext typo ("playlsit"), and 2-word missing-space split ("jakse")
+    // 7. Core 1-edit swap typo ("teh"), dead-end 3-char ext typo ("akw" -> "awkward"),
+    //    4+-char SymSpell ext typo ("playlsit"), and 2-word missing-space split ("jakse")
     { prefix: 'teh', limit: 6, context: { prev: 'check', recent: ['please', 'check'], textBefore: 'please check ' } },
+    { prefix: 'akw', limit: 6, context: { prev: 'is', prev2: 'this', recent: ['well', 'this', 'is'], textBefore: 'Well this is ' } },
     { prefix: 'playlsit', limit: 6, context: { prev: 'my', recent: ['open', 'my'], textBefore: 'open my ' } },
     { prefix: 'jakse', limit: 6, context: { prev: 'ahoj', recent: ['ahoj'], textBefore: 'ahoj ' } },
     // 8. Calibrated <unk> extension tail completion (>20479 EN / >32767 CS)

@@ -8,7 +8,7 @@
 
 import {
   Predictor, PersonalModel, applyPrefixCase, stripDiacritics, matchKey,
-  withinOneEditPrefix, defaultTypoScorer,
+  prefixEditKind, withinOneEditPrefix, defaultTypoScorer,
 } from '../engine/index.js';
 import { WORDS as WORDS_EN } from '../engine/data/words-en.js';
 import { WORDS as WORDS_CS } from '../engine/data/words-cs.js';
@@ -307,7 +307,27 @@ check('1-letter prefix in settled Czech suppresses English contractions',
   !p.predict('i', 5, { prev: 'jsem', recent: ['já', 'už', 'jsem'] }).includes("i'm"),
   JSON.stringify(p.predict('i', 5, { prev: 'jsem', recent: ['já', 'už', 'jsem'] })));
 
-// Experiment 5: swaps, minExtraDelLen = 3, SymSpell ext typos, pluggable typoScorer.
+// Experiment 5: swaps, minExtraDelLen = 3, SymSpell ext typos, pluggable typoScorer,
+// prefixEditKind edit-type weights, and dead-end 3-letter ext typo recovery.
+check('prefixEditKind classifies swap, sub, skip, extra, and exact prefixes in priority order',
+  prefixEditKind('awkward', 'akw', true, 3) === 'swap'
+    && prefixEditKind('awkward', 'akw', false, 3) === 'skip'
+    && prefixEditKind('the', 'teh', true, 3) === 'swap'
+    && prefixEditKind('always', 'akw', true, 3) === 'sub'
+    && prefixEditKind('hello', 'hllo', true, 3) === 'skip'
+    && prefixEditKind('away', 'akw', true, 3) === 'extra'
+    && prefixEditKind('play', 'playl', true, 3) === 'extra'
+    && prefixEditKind('a', 'am', true, 3) === null
+    && prefixEditKind('hello', 'hel', true, 3) === null
+    && prefixEditKind('hello', '', true, 3) === null);
+check('defaultTypoScorer differentiates 3+ swaps, sub/skip/2-char swaps, and 3-char vs 4+ extra deletes',
+  defaultTypoScorer('awkward', 'akw') > defaultTypoScorer('always', 'akw')
+    && defaultTypoScorer('always', 'akw') === defaultTypoScorer('hello', 'hllo')
+    && defaultTypoScorer('no', 'on') === defaultTypoScorer('always', 'akw')
+    && defaultTypoScorer('always', 'akw') > defaultTypoScorer('play', 'playl')
+    && defaultTypoScorer('play', 'playl') > defaultTypoScorer('away', 'akw')
+    && defaultTypoScorer('away', 'akw') > 0
+    && defaultTypoScorer('hello', 'hel') === 0);
 check('withinOneEditPrefix supports adjacent swaps and blocks 2->1 extra-char deletes',
   withinOneEditPrefix('the', 'teh', true, 3)
     && !withinOneEditPrefix('a', 'am', true, 3)
@@ -329,6 +349,46 @@ check('SymSpell extension typo index recovers playlsit and algorimtus',
   p.predict('playlsit', 5)[0] === 'playlist'
     && p.predict('algorimtus', 5)[0] === 'algoritmus',
   JSON.stringify([p.predict('playlsit', 3), p.predict('algorimtus', 3)]));
+
+// Dead-end 3-letter extension typo recovery (Prediction Game Case 17 + synthetic probes).
+const case17 = p.predict('akw', 6, { prev: 'is', prev2: 'this', recent: ['well', 'this', 'is'] });
+check('Prediction Game Case 17: "Well this is akw" recovers "awkward" in top 3',
+  case17.slice(0, 3).includes('awkward'),
+  JSON.stringify(case17));
+
+const deadEnd3Pred = new Predictor([
+  { id: 'en', words: [['away', 5000], ['zebra', 100]] },
+  { id: 'cs', words: [['auto', 5000]] },
+]);
+deadEnd3Pred.addWords('en', [
+  ['awkward', 200],
+  ['quartz', 180],
+  ['sharedext', 160],
+  ['zkqword', 150],
+]);
+deadEnd3Pred.addWords('cs', [
+  ['sharedext', 140],
+]);
+check('dead-end 3-letter ext probe recovers extSymDel skips, both adjacent extThree swaps, and sharedExt',
+  deadEnd3Pred.predict('akw', 6).includes('awkward')
+    && deadEnd3Pred.predict('uqar'.slice(0, 3), 6).includes('quartz')
+    && deadEnd3Pred.predict('qur', 6).includes('quartz')
+    && deadEnd3Pred.predict('hsa', 6).includes('sharedext')
+    && deadEnd3Pred.predict('zkq', 6)[0] === 'zkqword',
+  JSON.stringify([
+    deadEnd3Pred.predict('akw', 6),
+    deadEnd3Pred.predict('uqa', 6),
+    deadEnd3Pred.predict('qur', 6),
+    deadEnd3Pred.predict('hsa', 6),
+  ]));
+
+const oneLearnCase17Pm = new PersonalModel(null);
+oneLearnCase17Pm.learn('awkward', { prev: 'is' });
+p.setPersonal(oneLearnCase17Pm);
+check('1-sighting learned ext word retains dead-end 3-letter typo recovery ("akw" -> "awkward")',
+  p.predict('akw', 6, { prev: 'is', prev2: 'this', recent: ['well', 'this', 'is'] }).includes('awkward'),
+  JSON.stringify(p.predict('akw', 6, { prev: 'is', prev2: 'this', recent: ['well', 'this', 'is'] })));
+p.setPersonal(null);
 
 const customScorerPred = new Predictor(
   [{ id: 'en', words: [['hello', 100], ['world', 100]] }],
