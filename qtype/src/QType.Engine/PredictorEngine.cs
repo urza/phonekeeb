@@ -30,6 +30,8 @@ public sealed class PredictorEngine
     private const double DefaultNeuralAlpha = 0.55;
     private const double DefaultNeuralUnkScale = 1.0;
     private const double OovP = 1e-7;
+    private const double UserCustomWordProb = 1.8e-4;
+    private const double ImportedKeepWordProb = 3.5e-5;
 
     private readonly StaticAssets _assets;
     private readonly MiniLmInstance?[] _neural = new MiniLmInstance?[2];
@@ -37,11 +39,15 @@ public sealed class PredictorEngine
     private readonly double[] _neuralUnkFactor = [0.0, 0.0];
 
     private PersonalStore? _personal;
+    private PersonalOverrides? _overrides;
     private readonly double _defaultPersonalWeight;
     private double? _personalWeightOverride;
     private readonly List<VocabEntry> _personalEntries = [];
     private readonly List<VocabEntry> _personalExtEntries = [];
     private readonly List<VocabEntry> _personalExactExtEntries = [];
+    private readonly List<VocabEntry> _overrideEntries = [];
+    private readonly HashSet<string> _explicitCustomKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _knownCustomOrPersonalKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _personalScoredWords = new(StringComparer.Ordinal);
     private readonly HashSet<int>[] _shadowedExt = [new(), new()];
     private readonly HashSet<string> _shadowedShared = new(StringComparer.Ordinal);
@@ -83,11 +89,18 @@ public sealed class PredictorEngine
         SyncPersonalEntries();
     }
 
+    public void SetOverrides(PersonalOverrides? overrides)
+    {
+        _overrides = overrides;
+        SyncPersonalEntries();
+    }
+
     public bool IsKnownWord(string word)
     {
         if (string.IsNullOrEmpty(word)) return false;
         string low = word.ToLowerInvariant();
         if (_assets.IsKnownStaticWord(low)) return true;
+        if (_overrides is not null && _overrides.IsKnownWord(word)) return true;
         if (_personal is not null && (_personal.Uni.ContainsKey(word) || _personal.Uni.ContainsKey(low) || _personal.Pinned.Contains(word)))
             return true;
         return false;
@@ -125,6 +138,9 @@ public sealed class PredictorEngine
         _personalEntries.Clear();
         _personalExtEntries.Clear();
         _personalExactExtEntries.Clear();
+        _overrideEntries.Clear();
+        _explicitCustomKeys.Clear();
+        _knownCustomOrPersonalKeys.Clear();
         _personalScoredWords.Clear();
         _shadowedExt[0].Clear();
         _shadowedExt[1].Clear();
@@ -132,76 +148,145 @@ public sealed class PredictorEngine
         _adjustedExt.Clear();
         _pinnedCase.Clear();
 
-        if (_personal is null) return;
-
-        foreach (string w in _personal.PinnedOrder)
+        if (_personal is not null)
         {
-            if (w != w.ToLowerInvariant() && !_personal.Blocked.Contains(w))
-                _pinnedCase[w.ToLowerInvariant()] = w;
-        }
-
-        void MarkShadowed(int langIdx, int idx)
-        {
-            if (!_shadowedExt[langIdx].Add(idx)) return;
-            var lang = _assets.Langs[langIdx];
-            if (lang.ExtProbs[idx] > 0)
-                _adjustedExt.Add((langIdx, lang.ExtKeys[idx], lang.ExtProbs[idx]));
-        }
-
-        foreach (string bw in _personal.Blocked)
-        {
-            if (bw == bw.ToLowerInvariant())
+            foreach (string w in _personal.PinnedOrder)
             {
-                var hit = ResolveStaticEntry(bw);
-                if (hit is { LangIdx: >= 0 } h)
-                    MarkShadowed(h.LangIdx, h.ExtIdx);
-            }
-        }
-
-        var extOrder = new List<string>();
-        var extByWord = new Dictionary<string, (VocabEntry Entry, int MaxCount)>(StringComparer.Ordinal);
-
-        foreach (string word in _personal.UniOrder)
-        {
-            int count = _personal.Uni[word];
-            if (count < 1 || _personal.Blocked.Contains(word)) continue;
-            string lw = word.ToLowerInvariant();
-            var hit = ResolveStaticEntry(word)
-                ?? (_pinnedCase.TryGetValue(lw, out string? pc) && pc == word ? ResolveStaticEntry(lw) : null);
-
-            if (hit is { } h)
-            {
-                if (h.Entry.IsExt)
+                if (_personal.Blocked.Contains(w)) continue;
+                string pKey = StringFolding.MatchKey(w);
+                if (pKey.Length > 0)
                 {
-                    if (h.LangIdx >= 0) MarkShadowed(h.LangIdx, h.ExtIdx);
-                    else _shadowedShared.Add(h.Entry.Word);
-                    _personalScoredWords.Add(h.Entry.Word);
-                    if (!extByWord.TryGetValue(h.Entry.Word, out var cur))
-                    {
-                        extOrder.Add(h.Entry.Word);
-                        extByWord[h.Entry.Word] = (h.Entry, count);
-                    }
-                    else if (count > cur.MaxCount)
-                    {
-                        extByWord[h.Entry.Word] = (cur.Entry, count);
-                    }
+                    _explicitCustomKeys.Add(pKey);
+                    _knownCustomOrPersonalKeys.Add(pKey);
                 }
-                continue;
+                if (w != w.ToLowerInvariant())
+                    _pinnedCase[w.ToLowerInvariant()] = w;
             }
 
-            if (count < PersonalStore.PersonalMinCount) continue;
-            if (word == lw && _pinnedCase.ContainsKey(lw)) continue;
-            _personalScoredWords.Add(word);
-            _personalScoredWords.Add(lw);
-            string pKey = StringFolding.MatchKey(word);
-            _personalEntries.Add(new VocabEntry { Word = word, Key = pKey, CharMask = StringFolding.ComputeCharMask(pKey) });
+            void MarkShadowed(int langIdx, int idx)
+            {
+                if (!_shadowedExt[langIdx].Add(idx)) return;
+                var lang = _assets.Langs[langIdx];
+                if (lang.ExtProbs[idx] > 0)
+                    _adjustedExt.Add((langIdx, lang.ExtKeys[idx], lang.ExtProbs[idx]));
+            }
+
+            foreach (string bw in _personal.Blocked)
+            {
+                if (bw == bw.ToLowerInvariant())
+                {
+                    var hit = ResolveStaticEntry(bw);
+                    if (hit is { LangIdx: >= 0 } h)
+                        MarkShadowed(h.LangIdx, h.ExtIdx);
+                }
+            }
+
+            var extOrder = new List<string>();
+            var extByWord = new Dictionary<string, (VocabEntry Entry, int MaxCount)>(StringComparer.Ordinal);
+
+            foreach (string word in _personal.UniOrder)
+            {
+                int count = _personal.Uni[word];
+                if (count < 1 || _personal.Blocked.Contains(word)) continue;
+                string lw = word.ToLowerInvariant();
+                var hit = ResolveStaticEntry(word)
+                    ?? (_pinnedCase.TryGetValue(lw, out string? pc) && pc == word ? ResolveStaticEntry(lw) : null);
+
+                if (hit is { } h)
+                {
+                    if (count >= PersonalStore.PersonalMinCount)
+                        _knownCustomOrPersonalKeys.Add(h.Entry.Key);
+
+                    if (h.Entry.IsExt)
+                    {
+                        if (h.LangIdx >= 0) MarkShadowed(h.LangIdx, h.ExtIdx);
+                        else _shadowedShared.Add(h.Entry.Word);
+                        _personalScoredWords.Add(h.Entry.Word);
+                        if (!extByWord.TryGetValue(h.Entry.Word, out var cur))
+                        {
+                            extOrder.Add(h.Entry.Word);
+                            extByWord[h.Entry.Word] = (h.Entry, count);
+                        }
+                        else if (count > cur.MaxCount)
+                        {
+                            extByWord[h.Entry.Word] = (cur.Entry, count);
+                        }
+                    }
+                    continue;
+                }
+
+                if (count < PersonalStore.PersonalMinCount) continue;
+                if (word == lw && _pinnedCase.ContainsKey(lw)) continue;
+                _personalScoredWords.Add(word);
+                _personalScoredWords.Add(lw);
+                string pKey = StringFolding.MatchKey(word);
+                if (pKey.Length > 0)
+                    _knownCustomOrPersonalKeys.Add(pKey);
+                _personalEntries.Add(new VocabEntry { Word = word, Key = pKey, CharMask = StringFolding.ComputeCharMask(pKey) });
+            }
+
+            foreach (string ew in extOrder)
+            {
+                var (entry, maxCount) = extByWord[ew];
+                if (maxCount >= PersonalStore.PersonalMinCount) _personalExtEntries.Add(entry);
+                else _personalExactExtEntries.Add(entry);
+            }
         }
 
-        foreach (string ew in extOrder)
+        if (_overrides is not null)
         {
-            var (entry, maxCount) = extByWord[ew];
-            if (maxCount >= PersonalStore.PersonalMinCount) _personalExtEntries.Add(entry);
-            else _personalExactExtEntries.Add(entry);
+            foreach (string uw in _overrides.UserWords)
+            {
+                if (_personal is not null && _personal.Blocked.Contains(uw)) continue;
+                string uKey = StringFolding.MatchKey(uw);
+                if (uKey.Length > 0)
+                {
+                    _explicitCustomKeys.Add(uKey);
+                    _knownCustomOrPersonalKeys.Add(uKey);
+                }
+            }
+
+            foreach (var raw in _overrides.ExtraEntries)
+            {
+                string display = raw.Word;
+                string low = display.ToLowerInvariant();
+                if (_personal is not null && (_personal.Blocked.Contains(display) || _personal.Blocked.Contains(low)))
+                    continue;
+
+                bool isUserWord = _overrides.IsUserWord(display);
+                if (display != low)
+                {
+                    if (isUserWord || !_pinnedCase.ContainsKey(low))
+                        _pinnedCase[low] = display;
+                }
+                else if (isUserWord)
+                {
+                    _pinnedCase.Remove(low);
+                }
+
+                if (raw.Key.Length > 0)
+                    _knownCustomOrPersonalKeys.Add(raw.Key);
+
+                double floorP = isUserWord ? UserCustomWordProb : ImportedKeepWordProb;
+                var staticHit = ResolveStaticEntry(low);
+                double pEn = staticHit is { } sh1 ? Math.Max(sh1.Entry.PEn, floorP) : floorP;
+                double pCs = staticHit is { } sh2 ? Math.Max(sh2.Entry.PCs, floorP) : floorP;
+
+                _personalScoredWords.Add(display);
+                _personalScoredWords.Add(low);
+                _overrideEntries.Add(new VocabEntry
+                {
+                    Word = display,
+                    Key = raw.Key,
+                    CharMask = raw.CharMask,
+                    PEn = pEn,
+                    PCs = pCs,
+                    HasEn = true,
+                    HasCs = true,
+                    RankEn = staticHit is { } sr1 ? sr1.Entry.RankEn : -1,
+                    RankCs = staticHit is { } sr2 ? sr2.Entry.RankCs : -1,
+                });
+            }
         }
     }
 
@@ -433,6 +518,16 @@ public sealed class PredictorEngine
     private static void InsertTopK(List<TopItem> buf, int cap, double score, string word, bool isTypo)
     {
         int len = buf.Count;
+        for (int existing = 0; existing < len; existing++)
+        {
+            if (buf[existing].Word == word)
+            {
+                if (score <= buf[existing].Score) return;
+                buf.RemoveAt(existing);
+                len--;
+                break;
+            }
+        }
         if (len >= cap && score <= buf[len - 1].Score) return;
         int pos = len;
         while (pos > 0 && score > buf[pos - 1].Score) pos--;
@@ -503,6 +598,8 @@ public sealed class PredictorEngine
                 var lang = _assets.Langs[j];
                 double lp = prior[j];
                 double uni = _assets.WordProbInLang(j, low);
+                if (_overrides is not null && _overrides.IsKnownWord(low))
+                    uni = Math.Max(uni, _overrides.IsUserWord(low) ? UserCustomWordProb : ImportedKeepWordProb);
                 var bi = succ[j];
                 var tri = succ2[j];
 
@@ -700,6 +797,8 @@ public sealed class PredictorEngine
 
         if (_personalEntries.Count > 0)
             lists.Add((_personalEntries, 2, true));
+        if (p.Length > 0 && _overrideEntries.Count > 0)
+            lists.Add((_overrideEntries, 2, true));
 
         int bufCap = limit + 4;
         var topExact = new List<TopItem>(bufCap);
@@ -1291,6 +1390,52 @@ public sealed class PredictorEngine
                     totalScore += bestPairScore;
                     InsertTopK(topTypo, bufCap, bestPairScore, outPair, true);
                 }
+            }
+        }
+
+        // User custom words & explicit typo=Fix rules take priority over statistical 1-edit typo guesses:
+        // adding "qtype" to custom words (or accepting it once via Alt+N) must complete "qtyp" -> "qtype"
+        // and never offer "type" ahead of "qtype" even when "type" has strong bigram/neural context.
+        if (p.Length >= 2)
+        {
+            if (_overrides is not null && _overrides.TryGetTypoRule(prefix, out string ruleTarget) &&
+                (blocked is null || !blocked.Contains(ruleTarget)))
+            {
+                double topCurr = Math.Max(
+                    topExact.Count > 0 ? topExact[0].Score : 0.0,
+                    topTypo.Count > 0 ? topTypo[0].Score : 0.0);
+                double ruleScore = Math.Max(1e-2, topCurr * 4.0);
+                totalScore += ruleScore;
+                InsertTopK(topTypo, bufCap, ruleScore, ruleTarget, isTypo: true);
+            }
+            else if (_explicitCustomKeys.Contains(p))
+            {
+                // The user typed an entire explicit custom/pinned word ("qtype"): suppress
+                // fuzzy typo replacements ("type", "types") so floating popups get out of the way.
+                for (int i = 0; i < topTypo.Count; i++)
+                    totalScore = Math.Max(0.0, totalScore - topTypo[i].Score);
+                topTypo.Clear();
+            }
+            else if (topExact.Count > 0 && topTypo.Count > 0)
+            {
+                double bestTypo = topTypo[0].Score;
+                bool boosted = false;
+                for (int i = 0; i < topExact.Count; i++)
+                {
+                    var cur = topExact[i];
+                    string itemKey = StringFolding.MatchKey(cur.Word);
+                    bool protectFromTypo = _explicitCustomKeys.Contains(itemKey) ||
+                                           (itemKey == p && _knownCustomOrPersonalKeys.Contains(itemKey));
+                    if (protectFromTypo && cur.Score <= bestTypo)
+                    {
+                        double lifted = bestTypo * 1.5 + cur.Score;
+                        totalScore += lifted - cur.Score;
+                        topExact[i] = new TopItem(lifted, cur.Word, cur.IsTypo);
+                        boosted = true;
+                    }
+                }
+                if (boosted)
+                    topExact.Sort((a, b) => b.Score.CompareTo(a.Score));
             }
         }
 

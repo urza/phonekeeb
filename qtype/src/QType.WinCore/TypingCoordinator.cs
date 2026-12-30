@@ -641,14 +641,15 @@ public sealed class TypingCoordinator : IDisposable
     public PersonalOverridesSnapshot GetPersonalOverridesSnapshot() =>
         _engine.GetPersonalOverridesSnapshot();
 
-    public bool LearnPersonalWord(string word)
+    public bool LearnPersonalWord(string word, bool schedulePrediction = true)
     {
         bool ok = _engine.LearnPersonalWord(word);
         if (ok)
         {
             _suppressedAutoFixWords.Remove(word);
             PersonalOverridesChanged?.Invoke();
-            SchedulePrediction();
+            if (schedulePrediction)
+                SchedulePrediction();
         }
         return ok;
     }
@@ -834,17 +835,49 @@ public sealed class TypingCoordinator : IDisposable
 
         var parsed = _session.ParseCurrent();
         string word = chosen.Word;
-        bool needLeadingSpace = parsed.Prefix.Length == 0 && TextSession.NeedsLeadingSpaceBeforeNextWord(parsed.TextBefore);
-        string toInsert = (needLeadingSpace ? " " : "") + word + " ";
-        int backspaces = StringFolding.CountBackspaceUnits(parsed.Prefix);
+        bool shouldLearnUnknown = (chosen.Verbatim || !_engine.IsKnownWord(word)) &&
+                                  word.Length >= 2 &&
+                                  !word.Contains(' ') &&
+                                  StringFolding.IsValidWord(word);
 
-        _session.ApplyReplacementToBuffer(parsed.Prefix.Length, toInsert);
+        bool needLeadingSpace = parsed.Prefix.Length == 0 && TextSession.NeedsLeadingSpaceBeforeNextWord(parsed.TextBefore);
+        string toInsert;
+        int backspaces;
+        int deleteFromBuffer;
+        if (!needLeadingSpace && string.Equals(word, parsed.Prefix, StringComparison.Ordinal))
+        {
+            // When confirming an already-typed verbatim word via Alt+N, append the trailing space
+            // directly instead of backspacing and retyping the identical letters.
+            toInsert = " ";
+            backspaces = 0;
+            deleteFromBuffer = 0;
+        }
+        else
+        {
+            toInsert = (needLeadingSpace ? " " : "") + word + " ";
+            backspaces = StringFolding.CountBackspaceUnits(parsed.Prefix);
+            deleteFromBuffer = parsed.Prefix.Length;
+        }
+
+        _session.ApplyReplacementToBuffer(deleteFromBuffer, toInsert);
         _session.ClearAutoFix();
         _selectedIndex = 0;
         _autoSpacePending = _smartAutoSpaceSnap;
 
         Win32Interop.SendTextReplacement(backspaces, toInsert, releaseAltFirst);
         SuggestionAccepted?.Invoke(word, index, false);
+
+        if (shouldLearnUnknown && LearnPersonalWord(word, schedulePrediction: false))
+        {
+            if (_protoAudioTick)
+                SoftTickPlayer.PlayAutoFixPip();
+
+            FeedbackToastRequested?.Invoke(new FeedbackToastEvent(
+                "LEARNED",
+                word,
+                "Saved to custom words",
+                IsPositive: true));
+        }
 
         ValidateActiveLookback();
         SchedulePrediction();

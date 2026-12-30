@@ -22,7 +22,7 @@ public sealed class EngineRuntime
         _overrides = PersonalOverrides.LoadFromSearchDirs(GetPersonalSearchDirs(), GetPersonalOverridesSavePath());
         if (loadFullSynchronously)
         {
-            var full = BuildFullEngine();
+            var full = BuildFullEngine(_overrides);
             _engine = full.Engine;
             _status = full.Status;
             IsFullLoaded = true;
@@ -32,7 +32,9 @@ public sealed class EngineRuntime
         else
         {
             var coreAssets = StaticAssets.LoadCore(readAsset);
-            _engine = coreAssets.CreatePredictor(includeNeural: false);
+            var coreEngine = coreAssets.CreatePredictor(includeNeural: false);
+            coreEngine.SetOverrides(_overrides);
+            _engine = coreEngine;
             _status = "Core 6k · loading 475k + LM...";
         }
     }
@@ -44,9 +46,10 @@ public sealed class EngineRuntime
         {
             try
             {
-                var full = BuildFullEngine();
+                var full = BuildFullEngine(_overrides);
                 lock (_predictLock)
                 {
+                    full.Engine.SetOverrides(_overrides);
                     _engine = full.Engine;
                     IsFullLoaded = true;
                     HasPersonalModel = full.HasPersonal;
@@ -71,7 +74,7 @@ public sealed class EngineRuntime
             try
             {
                 var ov = PersonalOverrides.LoadFromSearchDirs(GetPersonalSearchDirs(), GetPersonalOverridesSavePath());
-                var full = BuildFullEngine();
+                var full = BuildFullEngine(ov);
                 lock (_predictLock)
                 {
                     _overrides = ov;
@@ -169,46 +172,70 @@ public sealed class EngineRuntime
         }
     }
 
-    public bool LearnPersonalWord(string word)
+    public bool IsKnownWord(string word)
+    {
+        lock (_predictLock)
+        {
+            return _engine.IsKnownWord(word);
+        }
+    }
+
+    public bool LearnPersonalWord(string word, bool persistToDisk = true)
     {
         bool changed;
         lock (_predictLock)
         {
             changed = _overrides.AddUserWord(word);
-            if (changed) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            if (changed)
+            {
+                _engine.SetOverrides(_overrides);
+                if (persistToDisk) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            }
         }
         return changed;
     }
 
-    public bool RemoveLearnedPersonalWord(string word)
+    public bool RemoveLearnedPersonalWord(string word, bool persistToDisk = true)
     {
         bool changed;
         lock (_predictLock)
         {
             changed = _overrides.RemoveUserWord(word);
-            if (changed) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            if (changed)
+            {
+                _engine.SetOverrides(_overrides);
+                if (persistToDisk) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            }
         }
         return changed;
     }
 
-    public bool AddPersonalTypoRule(string typo, string target)
+    public bool AddPersonalTypoRule(string typo, string target, bool persistToDisk = true)
     {
         bool changed;
         lock (_predictLock)
         {
             changed = _overrides.AddUserTypoRule(typo, target);
-            if (changed) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            if (changed)
+            {
+                _engine.SetOverrides(_overrides);
+                if (persistToDisk) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            }
         }
         return changed;
     }
 
-    public bool RemovePersonalTypoRule(string typo)
+    public bool RemovePersonalTypoRule(string typo, bool persistToDisk = true)
     {
         bool changed;
         lock (_predictLock)
         {
             changed = _overrides.RemoveUserTypoRule(typo);
-            if (changed) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            if (changed)
+            {
+                _engine.SetOverrides(_overrides);
+                if (persistToDisk) _overrides.SaveTo(GetPersonalOverridesSavePath());
+            }
         }
         return changed;
     }
@@ -230,7 +257,7 @@ public sealed class EngineRuntime
         }
     }
 
-    private (PredictorEngine Engine, string Status, bool HasPersonal, bool HasPersonalLm) BuildFullEngine()
+    private (PredictorEngine Engine, string Status, bool HasPersonal, bool HasPersonalLm) BuildFullEngine(PersonalOverrides? overrides = null)
     {
         var assets = StaticAssets.LoadFull(_readAsset);
         PersonalStore? personal = TryLoadPersonalStore();
@@ -244,6 +271,7 @@ public sealed class EngineRuntime
             csLm: csLm,
             personal: personal,
             personalWeight: personal?.Weight);
+        engine.SetOverrides(overrides ?? _overrides);
 
         bool anyPersonalLm = enPersonal || csPersonal;
         string lmTag = (enPersonal, csPersonal) switch

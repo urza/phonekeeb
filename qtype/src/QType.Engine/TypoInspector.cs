@@ -69,6 +69,7 @@ public sealed class PersonalOverrides
     ];
 
     private readonly List<string> _userWords = [];
+    private readonly HashSet<string> _userWordsLower = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _userTypoRules = new(StringComparer.OrdinalIgnoreCase);
 
     // Imported read-only from decisions.tsv / review-words.tsv / personal-model.json "typos" if present.
@@ -82,6 +83,7 @@ public sealed class PersonalOverrides
     private bool _seededDefaults;
 
     public IReadOnlyList<VocabEntry> ExtraEntries => _extraEntries;
+    public IReadOnlyList<string> UserWords => _userWords;
 
     public PersonalOverridesSnapshot GetSnapshot() =>
         new(
@@ -94,6 +96,12 @@ public sealed class PersonalOverrides
     {
         if (string.IsNullOrEmpty(word)) return false;
         return _allKnownLower.Contains(word.ToLowerInvariant());
+    }
+
+    public bool IsUserWord(string word)
+    {
+        if (string.IsNullOrEmpty(word)) return false;
+        return _userWordsLower.Contains(word.ToLowerInvariant());
     }
 
     public bool TryGetPreferredCase(string lowWord, out string cased) =>
@@ -362,6 +370,7 @@ public sealed class PersonalOverrides
 
     private void RebuildDerived()
     {
+        _userWordsLower.Clear();
         _allKnownLower.Clear();
         _preferredCaseByLower.Clear();
         _extraEntries.Clear();
@@ -376,6 +385,7 @@ public sealed class PersonalOverrides
         foreach (string w in _userWords)
         {
             string low = w.ToLowerInvariant();
+            _userWordsLower.Add(low);
             _allKnownLower.Add(low);
             if (w != low) _preferredCaseByLower[low] = w;
             else _preferredCaseByLower.Remove(low);

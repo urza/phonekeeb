@@ -1,0 +1,10 @@
+Change: Wire PersonalOverrides custom words and typo=Fix rules directly into PredictorEngine so custom words complete cleanly without losing to 1-edit typo suggestions (like "qtype" -> "type"), and automatically learn unknown verbatim words into custom words when accepted via Alt+number or chip click.
+Preconditions: qtype.exe running on Windows; "qtype" not initially present in personal-overrides.json.
+User Flow:
+1. Type an unknown word "qtype" in an input field; observe that chip #1 offers "type" and the last chip (Alt+5) offers verbatim "qtype".
+2. Press Alt+5 (or click the verbatim "qtype" chip) to accept "qtype".
+3. Type "qtyp" and "qtype" a second time in a sentence such as "I use qtype".
+4. Open Settings -> Personal words & typo rules, confirm "qtype" appears as a removable custom word chip, remove it, re-add "qtype" via the Settings input box, and type "I added qtype" again.
+Expected Result: Accepting verbatim "qtype" via Alt+5 appends a space without backspace flicker, saves "qtype" to custom words, and shows a "LEARNED" toast; on subsequent typing (or after adding "qtype" in Settings), "qt"/"qty"/"qtyp" offer "qtype" at #1 [Tab], and completing "qtype" suppresses fuzzy "type" typo replacements and never flags or auto-fixes "qtype" on Space.
+Edge Cases: Custom word typed after strong bigram/neural English or Czech context ("the qtype", "this qtype", "používám qtype"), capitalized sentence-initial "Qtype", mixed-case custom words ("ChatGPT"), and explicit user "typo=Fix" rules ("chatgpd=ChatGPT") surfacing live before Space.
+Bug Repro: Add "qtype" to Custom Words in Settings (or accept "qtype" via Alt+number) and type "qtype"; PredictorEngine previously ignored PersonalOverrides and did not persist verbatim Alt+number accepts, so it kept offering "type" as a #1 typo replacement over "qtype".

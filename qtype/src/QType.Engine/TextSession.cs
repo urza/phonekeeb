@@ -65,7 +65,12 @@ public sealed record SuggestionSnapshot(
 
         var item = Items[index];
         if (item.Verbatim)
-            return false;
+        {
+            // A lone verbatim fallback at index 0 (0 dictionary matches) stays hidden and never owns Tab,
+            // whereas a verbatim chip at index > 0 is the explicit "accept & learn my typed word" choice
+            // alongside typo/completion candidates (so PopupList displays Alt+N / selected Tab consistently).
+            return index > 0;
+        }
 
         if (!string.IsNullOrEmpty(Prefix))
             return !string.Equals(item.Word, Prefix, StringComparison.Ordinal);
