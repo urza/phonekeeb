@@ -99,6 +99,14 @@ public static class Program
         HookVisibility(dockWindow);
         HookVisibility(whisperWindow);
         HookVisibility(popupListWindow);
+        lookbackWindow.OverlayActiveChanged += active =>
+        {
+            if (!active) coordinator.NotifyLookbackWindowHidden();
+        };
+        draftReviewWindow.OverlayActiveChanged += active =>
+        {
+            if (!active) coordinator.NotifyDraftReviewWindowHidden();
+        };
 
         var tray = new UnifiedTrayController(settings, coordinator);
 

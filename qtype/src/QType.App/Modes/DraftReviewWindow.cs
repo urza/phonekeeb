@@ -297,12 +297,13 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
                 leftPanel.Children.Add(unkBox);
             }
 
-            // Right-side "Keep" button to learn legitimate new words
+            // Right-side "Save" button to permanently add legitimate new words to custom dictionary
             var keepBtn = BuildFooterActionButton(
                 i == 0 ? "Alt+L" : null,
-                "Keep",
+                "Save",
                 accentColor: null,
                 onClick: () => _coordinator.KeepDraftIssueWord(issueIdx, releaseAltFirst: false));
+            keepBtn.ToolTip = "Save permanently to custom words";
             keepBtn.Margin = new Thickness(6, 0, 0, 0);
 
             Grid.SetColumn(leftPanel, 0);
@@ -362,9 +363,9 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
 
         var escBtn = BuildFooterActionButton(
             "Esc",
-            "Dismiss",
+            "Ignore",
             accentColor: null,
-            onClick: () => _coordinator.CloseDraftReview(markReviewed: true));
+            onClick: () => _coordinator.CloseDraftReview(markReviewed: true, suppressIssuesForSession: true));
         footerWrap.Children.Add(escBtn);
 
         _bodyStack.Children.Add(footerWrap);

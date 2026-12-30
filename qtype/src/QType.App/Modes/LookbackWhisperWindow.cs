@@ -179,17 +179,17 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
                 Orientation = WpfOrientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
                 Cursor = WpfCursors.Hand,
-                ToolTip = "Click or press Alt+Backspace to fix retroactively",
+                ToolTip = "Click or press Alt+Backspace to replace retroactively",
             };
 
-            fixClickArea.Children.Add(new TextBlock
+            var origTextBlock = new TextBlock
             {
                 Text = state.OriginalWord,
                 FontSize = 12.5,
-                Foreground = _palette.TextMutedBrush,
-                TextDecorations = TextDecorations.Strikethrough,
+                Foreground = _palette.TextBrush,
                 VerticalAlignment = VerticalAlignment.Center,
-            });
+            };
+            fixClickArea.Children.Add(origTextBlock);
             fixClickArea.Children.Add(new TextBlock
             {
                 Text = " → ",
@@ -210,6 +210,8 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             keyBadge.Margin = new Thickness(8, 0, 0, 0);
             fixClickArea.Children.Add(keyBadge);
 
+            fixClickArea.MouseEnter += (_, _) => origTextBlock.TextDecorations = TextDecorations.Strikethrough;
+            fixClickArea.MouseLeave += (_, _) => origTextBlock.TextDecorations = null;
             fixClickArea.PreviewMouseLeftButtonDown += (_, e) =>
             {
                 e.Handled = true;
@@ -236,7 +238,7 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             });
         }
 
-        // Keep / Learn personal word button (Alt+L)
+        // Save permanently to custom words (Alt+L)
         var keepChip = new Border
         {
             CornerRadius = new CornerRadius(5),
@@ -247,7 +249,7 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = WpfCursors.Hand,
-            ToolTip = "Save as a valid personal word (Alt+L)",
+            ToolTip = "Save permanently to custom words (Alt+L)",
         };
         var keepRow = new StackPanel { Orientation = WpfOrientation.Horizontal };
         keepRow.Children.Add(new TextBlock
@@ -260,7 +262,7 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
         });
         keepRow.Children.Add(new TextBlock
         {
-            Text = "Keep",
+            Text = "Save",
             FontSize = 11,
             FontWeight = FontWeights.Medium,
             Foreground = _palette.TextBrush,
@@ -275,6 +277,45 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             _coordinator.LearnActiveLookbackWord(releaseAltFirst: false);
         };
         mainRow.Children.Add(keepChip);
+
+        // Dismiss popup & leave word unchanged for this session (Esc)
+        var escChip = new Border
+        {
+            CornerRadius = new CornerRadius(5),
+            Background = _palette.KeyBadgeBgBrush,
+            BorderBrush = _palette.BorderBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(6, 1.5, 6, 1.5),
+            Margin = new Thickness(5, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = WpfCursors.Hand,
+            ToolTip = "Dismiss and leave your word unchanged (Esc)",
+        };
+        var escRow = new StackPanel { Orientation = WpfOrientation.Horizontal };
+        escRow.Children.Add(new TextBlock
+        {
+            Text = "Esc ",
+            FontSize = 9.5,
+            Foreground = _palette.TextMutedBrush,
+            FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        escRow.Children.Add(new TextBlock
+        {
+            Text = "Ignore",
+            FontSize = 11,
+            Foreground = _palette.TextMutedBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        escChip.Child = escRow;
+        escChip.MouseEnter += (_, _) => escChip.Background = _palette.HoverBrush;
+        escChip.MouseLeave += (_, _) => escChip.Background = _palette.KeyBadgeBgBrush;
+        escChip.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            _coordinator.DismissLookback();
+        };
+        mainRow.Children.Add(escChip);
 
         var snoozeBtn = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _);
         snoozeBtn.Margin = new Thickness(6, 0, -4, 0);
