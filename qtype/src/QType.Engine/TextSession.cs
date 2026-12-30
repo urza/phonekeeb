@@ -168,6 +168,9 @@ public static class DeadKeyCombiner
 public sealed class TextSession
 {
     private const int MaxBufferLen = 800;
+    private const int QuoteBitDouble = 1;
+    private const int QuoteBitSingle = 2;
+    private const int QuoteBitBacktick = 4;
 
     private static readonly Regex PrefixRe = new(@"(?:[\p{L}'’]+(?:-[\p{L}'’]+)*-?)?$", RegexOptions.Compiled);
     private static readonly Regex PrevRe = new(@"([\p{L}'’]+(?:-[\p{L}'’]+)*) *$", RegexOptions.Compiled);
@@ -177,6 +180,9 @@ public sealed class TextSession
 
     private readonly StringBuilder _buf = new(256);
     private char? _pendingDeadKey;
+    // Cached lock-free bitmask of unclosed quotes on the active line so WH_KEYBOARD_LL
+    // can distinguish closing " / ' / ` from opening quotes in O(1) without allocations.
+    private volatile int _openQuoteMask;
 
     public string BufferText => _buf.ToString();
     public AutoFixRecord? LastAutoFix { get; private set; }
@@ -185,6 +191,7 @@ public sealed class TextSession
     {
         _buf.Clear();
         _pendingDeadKey = null;
+        _openQuoteMask = 0;
         LastAutoFix = null;
     }
 
@@ -192,10 +199,12 @@ public sealed class TextSession
     {
         _buf.Clear();
         _pendingDeadKey = null;
+        _openQuoteMask = 0;
         LastAutoFix = null;
         if (string.IsNullOrEmpty(textBeforeCaret)) return;
         int start = Math.Max(0, textBeforeCaret.Length - MaxBufferLen);
         _buf.Append(textBeforeCaret, start, textBeforeCaret.Length - start);
+        RefreshOpenQuoteMask();
     }
 
     public void OnDeadKey(char deadChar)
@@ -222,6 +231,7 @@ public sealed class TextSession
         }
 
         TrimIfLong();
+        RefreshOpenQuoteMask();
     }
 
     public void AppendChar(char c)
@@ -237,6 +247,7 @@ public sealed class TextSession
         }
         LastAutoFix = null;
         TrimIfLong();
+        RefreshOpenQuoteMask();
     }
 
     public void OnBackspace()
@@ -247,7 +258,10 @@ public sealed class TextSession
             return;
         }
         if (_buf.Length > 0)
+        {
             _buf.Length--;
+            RefreshOpenQuoteMask();
+        }
     }
 
     public void OnDeletePreviousWord()
@@ -258,6 +272,7 @@ public sealed class TextSession
             _buf.Length--;
         while (_buf.Length > 0 && !char.IsWhiteSpace(_buf[^1]))
             _buf.Length--;
+        RefreshOpenQuoteMask();
     }
 
     public void ApplyReplacementToBuffer(int deleteChars, string insertedText)
@@ -267,6 +282,7 @@ public sealed class TextSession
         if (remove > 0) _buf.Length -= remove;
         if (!string.IsNullOrEmpty(insertedText)) _buf.Append(insertedText);
         TrimIfLong();
+        RefreshOpenQuoteMask();
     }
 
     public void RecordAutoFix(string originalWord, string replacedWord, char separatorChar)
@@ -313,17 +329,151 @@ public sealed class TextSession
     }
 
     public static bool IsAutoSpaceSnapPunctuation(char c) =>
-        c is ',' or '.' or ';' or '!' or '?' or ')' or ']' or '}';
+        c is ',' or '.' or ';' or '!' or '?' or ')' or ']' or '}' or '\u201D' or '\u00BB';
+
+    // Evaluates whether a newly typed character right after an accepted suggestion should snap
+    // back over the trailing auto-space. Symmetric quotes (", ', `, and “ which closes Czech „)
+    // only snap when closing an open quote on the active line; opening quotes keep the space
+    // (so 'He said ' + '"' produces 'He said "' rather than 'He said"').
+    public bool IsAutoSpaceSnapChar(char c) =>
+        IsAutoSpaceSnapPunctuation(c) || IsClosingQuoteForMask(c, _openQuoteMask);
+
+    private static bool IsClosingQuoteForMask(char c, int mask) => c switch
+    {
+        '"' or '\u201C' => (mask & QuoteBitDouble) != 0,
+        '\u201D' or '\u00BB' => true,
+        '\'' or '\u2019' => (mask & QuoteBitSingle) != 0,
+        '`' => (mask & QuoteBitBacktick) != 0,
+        _ => false,
+    };
 
     // Clause/sentence punctuation moves to the left of the auto-space ("word |" + ',' -> "word, |"),
-    // whereas closing brackets snap without forcing a trailing space ("word |" + ')' -> "word)|").
+    // whereas closing brackets and closing quotes snap without forcing a trailing space
+    // ("\"something |" + '"' -> "\"something\"|").
     public static bool AutoSpaceSnapKeepsTrailingSpace(char c) =>
         c is ',' or '.' or ';' or '!' or '?';
 
-    // When accepting a next-word suggestion directly after punctuation with no separating space
-    // (for example manual "hello," + Tab, or "(word)" + Tab), prepend a space automatically.
-    public static bool NeedsLeadingSpaceBeforeNextWord(string textBefore) =>
-        textBefore.Length > 0 && textBefore[^1] is ',' or '.' or ';' or ':' or '!' or '?' or ')' or ']' or '}';
+    // When accepting a next-word suggestion directly after punctuation or a closed quote with no
+    // separating space (for example manual "hello," + Tab, "(word)" + Tab, or "\"word\"" + Tab),
+    // prepend a space automatically, while leaving opening quotes ("He said \"" + Tab) flush.
+    public static bool NeedsLeadingSpaceBeforeNextWord(string textBefore)
+    {
+        if (string.IsNullOrEmpty(textBefore))
+            return false;
+
+        char last = textBefore[^1];
+        if (last is ',' or '.' or ';' or ':' or '!' or '?' or ')' or ']' or '}' or '\u201D' or '\u00BB')
+            return true;
+
+        if (last is '"' or '\u201C')
+            return (ComputeOpenQuoteMask(textBefore) & QuoteBitDouble) == 0;
+        if (last is '\'' or '\u2019')
+            return (ComputeOpenQuoteMask(textBefore) & QuoteBitSingle) == 0;
+        if (last == '`')
+            return (ComputeOpenQuoteMask(textBefore) & QuoteBitBacktick) == 0;
+
+        return false;
+    }
+
+    private void RefreshOpenQuoteMask()
+    {
+        int len = _buf.Length;
+        int lineStart = len;
+        while (lineStart > 0 && _buf[lineStart - 1] is not ('\n' or '\r'))
+            lineStart--;
+
+        bool openDouble = false;
+        bool openSingle = false;
+        bool openBacktick = false;
+
+        for (int i = lineStart; i < len; i++)
+        {
+            char c = _buf[i];
+            if (c is '\u201E' or '\u00AB') openDouble = true;
+            else if (c is '\u201D' or '\u00BB') openDouble = false;
+            else if (c is '"' or '\u201C') openDouble = !openDouble;
+            else if (c == '`')
+            {
+                if (i + 2 < len && _buf[i + 1] == '`' && _buf[i + 2] == '`')
+                {
+                    i += 2;
+                    continue;
+                }
+                openBacktick = !openBacktick;
+            }
+            else if (!openSingle && c is '\'' or '\u2018' or '\u201A')
+            {
+                bool afterBoundary = i == lineStart ||
+                                     char.IsWhiteSpace(_buf[i - 1]) ||
+                                     _buf[i - 1] is '(' or '[' or '{';
+                if (afterBoundary)
+                    openSingle = true;
+            }
+            else if (openSingle && c is '\'' or '\u2019' or '\u2018')
+            {
+                bool inWordApostrophe = i > lineStart &&
+                                        i + 1 < len &&
+                                        char.IsLetterOrDigit(_buf[i - 1]) &&
+                                        char.IsLetterOrDigit(_buf[i + 1]);
+                if (!inWordApostrophe)
+                    openSingle = false;
+            }
+        }
+
+        _openQuoteMask = (openDouble ? QuoteBitDouble : 0) |
+                         (openSingle ? QuoteBitSingle : 0) |
+                         (openBacktick ? QuoteBitBacktick : 0);
+    }
+
+    public static int ComputeOpenQuoteMask(ReadOnlySpan<char> text)
+    {
+        int len = text.Length;
+        int lineStart = len;
+        while (lineStart > 0 && text[lineStart - 1] is not ('\n' or '\r'))
+            lineStart--;
+
+        bool openDouble = false;
+        bool openSingle = false;
+        bool openBacktick = false;
+
+        for (int i = lineStart; i < len; i++)
+        {
+            char c = text[i];
+            if (c is '\u201E' or '\u00AB') openDouble = true;
+            else if (c is '\u201D' or '\u00BB') openDouble = false;
+            else if (c is '"' or '\u201C') openDouble = !openDouble;
+            else if (c == '`')
+            {
+                if (i + 2 < len && text[i + 1] == '`' && text[i + 2] == '`')
+                {
+                    i += 2;
+                    continue;
+                }
+                openBacktick = !openBacktick;
+            }
+            else if (!openSingle && c is '\'' or '\u2018' or '\u201A')
+            {
+                bool afterBoundary = i == lineStart ||
+                                     char.IsWhiteSpace(text[i - 1]) ||
+                                     text[i - 1] is '(' or '[' or '{';
+                if (afterBoundary)
+                    openSingle = true;
+            }
+            else if (openSingle && c is '\'' or '\u2019' or '\u2018')
+            {
+                bool inWordApostrophe = i > lineStart &&
+                                        i + 1 < len &&
+                                        char.IsLetterOrDigit(text[i - 1]) &&
+                                        char.IsLetterOrDigit(text[i + 1]);
+                if (!inWordApostrophe)
+                    openSingle = false;
+            }
+        }
+
+        return (openDouble ? QuoteBitDouble : 0) |
+               (openSingle ? QuoteBitSingle : 0) |
+               (openBacktick ? QuoteBitBacktick : 0);
+    }
 
     public static bool IsTechnicalToken(string textBefore, string prefix)
     {

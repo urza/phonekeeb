@@ -1570,11 +1570,11 @@ public sealed class TypingCoordinator : IDisposable
                 return (IntPtr)1;
             }
 
-            // Snap closing/clause punctuation (, . ; ! ? ) ] }) back over the inserted auto-space.
+            // Snap closing/clause punctuation (, . ; ! ? ) ] } and closing quotes) back over the inserted auto-space.
             if (!ctrl && !alt)
             {
                 var (punctText, punctDead) = Win32Interop.TranslateKeyNonDestructive(vk, info.scanCode);
-                if (!punctDead && punctText.Length == 1 && TextSession.IsAutoSpaceSnapPunctuation(punctText[0]))
+                if (!punctDead && punctText.Length == 1 && _session.IsAutoSpaceSnapChar(punctText[0]))
                 {
                     char punct = punctText[0];
                     _autoSpacePending = TextSession.AutoSpaceSnapKeepsTrailingSpace(punct) && _smartAutoSpaceSnap;

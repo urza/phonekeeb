@@ -1,0 +1,9 @@
+Change: Snap closing quotes (", ', `, and Czech/English typographic closing quotes) back over the trailing auto-space after accepting a suggestion, while preserving the space before opening quotes.
+Preconditions: qtype.exe running on Windows with Smart auto-space snap enabled (default).
+User Flow:
+1. Type an opening quote followed by a partial word ("some), press Tab to accept "something", and immediately type " to close the quote.
+2. Type a word outside quotes (He -> Tab -> said -> Tab) and immediately type "some -> Tab -> " to open and close a quoted word after an accepted word.
+3. Repeat with punctuation inside quotes ("some -> Tab -> . -> "), Czech quotes („něc -> Tab -> “), single quotes ('some -> Tab -> ' and after an apostrophe word "I don't" -> Tab -> 'hello'), and inline code backticks (`some -> Tab -> `).
+Expected Result: Step 1 produces "something" with no trailing space before the closing quote; Step 2 keeps the space before the opening quote and snaps the closing quote to produce He said "something"; punctuation inside quotes ("something."), Czech quotes („něco“), single quotes ('something' vs I don't 'hello'), and backticks (`something`) all snap only on the closing delimiter.
+Edge Cases: Multiple quoted spans on the same line (First "one" and "two"), apostrophes inside single-quoted spans (He said 'it's fine'), and pressing Tab for a next-word suggestion right after closing "something" (prepends a space: "something" next ).
+Bug Repro: Type "some, press Tab to accept "something ", and type "; qtype previously left the trailing auto-space untouched, producing "something " instead of "something".
