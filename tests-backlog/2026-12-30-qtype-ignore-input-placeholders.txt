@@ -1,0 +1,10 @@
+Change: Ignore UIA input placeholders (such as Signal Desktop's "Zpráva"), sibling DOM elements outside the focused input, and read-only web text in CaretAndContextTracker, and stop passive click/focus probes from popping unsolicited suggestion overlays before typing.
+Preconditions: qtype.exe running on Windows with Signal Desktop (Czech or English UI) or another Electron/Chromium app showing placeholder text in an empty message composer.
+User Flow:
+1. Click into an empty Signal Desktop message input box displaying placeholder text ("Zpráva" or "Message").
+2. Observe whether any qtype suggestion popup appears on click, then press Alt+Space and Ctrl+Shift+K on the empty box.
+3. Type a word from scratch (for example "Ahoj ") and observe live suggestions and post-Space typo inspection.
+4. Click into an input box that already contains real user-typed text ("Nechal jsem "), confirm no popup appears passively on click, then type "g" and verify context-aware predictions ("gemini") appear.
+Expected Result: Placeholder text is never imported into qtype's buffer, never triggers autocomplete chips on click or Alt+Space, never contaminates the first typed word ("ZprávaAhoj"), and Ctrl+Shift+K reports an empty draft when only placeholder text is visible.
+Edge Cases: Contenteditable inputs using sibling Lexical placeholder divs, inline Slate read-only placeholder spans, CSS ::before pseudo-element placeholders, zero-width sentinel characters (\u200B, \uFEFF), and short drafts where -120 character UIA traversal previously leaked into preceding chat messages.
+Bug Repro: Focus or click an empty Signal Desktop composer showing placeholder "Zpráva"; qtype previously read "Zpráva" via unclamped UIA TextPattern traversal and popped up suggestions treating "Zpráva" as an active input word.

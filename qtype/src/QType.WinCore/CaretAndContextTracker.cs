@@ -40,6 +40,16 @@ public sealed class CaretAndContextTracker : IDisposable
         "consent",
     };
 
+    // UIA_AriaPropertiesPropertyId (30102): Chromium and Electron serialize HTML placeholder
+    // and aria-placeholder attributes here as "placeholder=Zpráva;multiline=true;...".
+    private static readonly AutomationProperty? AriaPropertiesProperty = TryLookupProperty(30102);
+
+    private static AutomationProperty? TryLookupProperty(int id)
+    {
+        try { return AutomationProperty.LookupById(id); }
+        catch { return null; }
+    }
+
     private readonly AutoResetEvent _wake = new(false);
     private readonly Thread _worker;
     private volatile bool _disposed;
@@ -89,11 +99,13 @@ public sealed class CaretAndContextTracker : IDisposable
                 var ranges = tp.GetSelection();
                 if (ranges is { Length: > 0 })
                 {
-                    var ctxRange = ranges[0].Clone();
-                    ctxRange.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -maxChars);
-                    string raw = ctxRange.GetText(maxChars + 32);
-                    if (!string.IsNullOrEmpty(raw))
-                        return raw.Replace("\r\n", "\n").Replace('\r', '\n');
+                    return TryExtractEditableTextBeforeCaret(
+                        focused,
+                        tp,
+                        ranges[0],
+                        docRange: null,
+                        caretRect: null,
+                        maxChars: maxChars);
                 }
             }
         }
@@ -281,10 +293,13 @@ public sealed class CaretAndContextTracker : IDisposable
                 if (ranges is { Length: > 0 })
                 {
                     TextPatternRange sel = ranges[0];
+                    TextPatternRange? docRange = TryGetDocumentRange(tp);
                     Rect[] rects = sel.GetBoundingRectangles();
+                    Rect? caretRect = null;
                     if (rects is { Length: > 0 } && IsValidRect(rects[0], monitor))
                     {
                         var r = rects[0];
+                        caretRect = r;
                         x = r.Right;
                         y = r.Top;
                         height = Math.Clamp(r.Height > 4 ? r.Height : 20, 14, 64);
@@ -294,11 +309,16 @@ public sealed class CaretAndContextTracker : IDisposable
                     {
                         // Chromium/Electron/Notepad often return an empty rect array for a
                         // collapsed caret range; expanding 1 character backward gives the exact
-                        // right edge of the last typed letter.
+                        // right edge of the last typed letter. Clamp strictly inside focused +
+                        // DocumentRange so an empty Electron composer never steps out into a
+                        // sibling placeholder (e.g. Signal's "Zpráva") or adjacent toolbar button.
                         try
                         {
                             var back = sel.Clone();
-                            if (back.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -1) != 0)
+                            if (back.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -1) != 0 &&
+                                (docRange is null || back.CompareEndpoints(TextPatternRangeEndpoint.Start, docRange, TextPatternRangeEndpoint.Start) >= 0) &&
+                                IsRangeInsideElement(back, focused) &&
+                                !IsRangeEntirelyReadOnly(back))
                             {
                                 Rect[] prevRects = back.GetBoundingRectangles();
                                 if (prevRects is { Length: > 0 } && IsValidRect(prevRects[^1], monitor))
@@ -319,23 +339,13 @@ public sealed class CaretAndContextTracker : IDisposable
 
                     if (includeContext)
                     {
-                        try
-                        {
-                            // Only sync context when selection is collapsed (no highlighted selection).
-                            string selected = sel.GetText(4);
-                            if (string.IsNullOrEmpty(selected))
-                            {
-                                var ctxRange = sel.Clone();
-                                ctxRange.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -120);
-                                string rawCtx = ctxRange.GetText(140);
-                                if (!string.IsNullOrEmpty(rawCtx))
-                                    contextBefore = rawCtx.Replace("\r\n", "\n").Replace('\r', '\n');
-                            }
-                        }
-                        catch
-                        {
-                            // Context read is best-effort.
-                        }
+                        contextBefore = TryExtractEditableTextBeforeCaret(
+                            focused,
+                            tp,
+                            sel,
+                            docRange,
+                            caretRect,
+                            maxChars: 120);
                     }
                 }
             }
@@ -354,6 +364,374 @@ public sealed class CaretAndContextTracker : IDisposable
             }
 
             return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? TryExtractEditableTextBeforeCaret(
+        AutomationElement focused,
+        TextPattern tp,
+        TextPatternRange sel,
+        TextPatternRange? docRange,
+        Rect? caretRect,
+        int maxChars)
+    {
+        try
+        {
+            // Only sync context when selection is collapsed (no highlighted selection).
+            if (!string.IsNullOrEmpty(sel.GetText(4)))
+                return null;
+
+            // Native inputs and Chromium role="textbox" editors expose ValuePattern:
+            // when only a placeholder ("Zpráva") is visible, Value is "" (or empty paragraph
+            // break) even if sibling DOM nodes or CSS ::before text exist in TextPattern.
+            if (focused.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+            {
+                try
+                {
+                    if (vp.Current.IsReadOnly)
+                        return null;
+
+                    string? val = vp.Current.Value;
+                    if (val is not null && StripInvisibleSentinels(val).AsSpan().Trim("\r\n").IsEmpty)
+                        return null;
+                }
+                catch
+                {
+                    // Continue with TextPattern checks if ValuePattern property retrieval fails.
+                }
+            }
+
+            // Reject carets sitting on read-only web documents or chat message history.
+            if (IsRangeEntirelyReadOnly(sel))
+                return null;
+
+            docRange ??= TryGetDocumentRange(tp);
+
+            var ctxRange = sel.Clone();
+            if (ctxRange.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -maxChars) == 0)
+                return null;
+
+            // Chromium's AXPlatformNodeTextRangeProviderWin::MoveEndpointByUnit walks across
+            // the entire web document AXTree without stopping at focused's start boundary,
+            // which otherwise sweeps sibling placeholders (e.g. Lexical's <div class="placeholder">Zpráva</div>
+            // in Signal Desktop) and preceding chat messages into ContextBeforeCaret.
+            if (docRange is not null &&
+                ctxRange.CompareEndpoints(TextPatternRangeEndpoint.Start, docRange, TextPatternRangeEndpoint.Start) < 0)
+            {
+                ctxRange.MoveEndpointByRange(TextPatternRangeEndpoint.Start, docRange, TextPatternRangeEndpoint.Start);
+            }
+
+            if (!IsRangeInsideElement(ctxRange, focused))
+            {
+                var clamped = TryClampBackwardInsideFocused(sel, focused, maxChars);
+                if (clamped is null)
+                    return null;
+                ctxRange = clamped;
+            }
+
+            if (ctxRange.CompareEndpoints(TextPatternRangeEndpoint.Start, sel, TextPatternRangeEndpoint.Start) >= 0)
+                return null;
+
+            // Reject non-editable inline placeholders (e.g. Slate <span contenteditable="false">Zpráva</span>
+            // or Blink CSS ::before pseudo-elements inside a contenteditable container).
+            if (IsRangeEntirelyReadOnly(ctxRange))
+                return null;
+
+            string raw = ctxRange.GetText(maxChars + 32);
+            if (string.IsNullOrEmpty(raw))
+                return null;
+
+            string cleaned = StripInvisibleSentinels(raw).Replace("\r\n", "\n").Replace('\r', '\n');
+            if (cleaned.AsSpan().Trim('\n').IsEmpty)
+                return null;
+
+            if (IsWholeControlPlaceholderText(focused, sel, ctxRange, docRange, cleaned))
+                return null;
+
+            if (caretRect is { } cRect && IsOverlaidRightOfCaret(ctxRange, cRect, cleaned))
+                return null;
+
+            return cleaned;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static TextPatternRange? TryGetDocumentRange(TextPattern tp)
+    {
+        try { return tp.DocumentRange; }
+        catch { return null; }
+    }
+
+    private static bool IsRangeEntirelyReadOnly(TextPatternRange range)
+    {
+        try
+        {
+            return range.GetAttributeValue(TextPattern.IsReadOnlyAttribute) is bool ro && ro;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsRangeInsideElement(TextPatternRange range, AutomationElement container)
+    {
+        try
+        {
+            var enclosing = range.GetEnclosingElement();
+            if (enclosing is null) return true;
+            return IsElementSelfOrDescendant(enclosing, container);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsElementSelfOrDescendant(AutomationElement element, AutomationElement ancestor)
+    {
+        if (Automation.Compare(element, ancestor))
+            return true;
+
+        // Fast reject: if element is an ancestor above focused (range leaked out of focused
+        // into sibling/page DOM), walking a few hops up from focused hits element immediately.
+        AutomationElement? upFromAncestor = ancestor;
+        for (int i = 0; i < 8; i++)
+        {
+            try { upFromAncestor = TreeWalker.RawViewWalker.GetParent(upFromAncestor); }
+            catch { break; }
+            if (upFromAncestor is null) break;
+            if (Automation.Compare(upFromAncestor, element))
+                return false;
+        }
+
+        AutomationElement? curr = element;
+        for (int depth = 0; depth < 24; depth++)
+        {
+            try { curr = TreeWalker.RawViewWalker.GetParent(curr); }
+            catch { break; }
+            if (curr is null) break;
+            if (Automation.Compare(curr, ancestor))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static TextPatternRange? TryClampBackwardInsideFocused(
+        TextPatternRange sel,
+        AutomationElement focused,
+        int maxChars)
+    {
+        var probeOne = sel.Clone();
+        if (probeOne.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -1) == 0 ||
+            !IsRangeInsideElement(probeOne, focused))
+        {
+            return null;
+        }
+
+        TextPatternRange best = probeOne;
+        int lo = 1;
+        int hi = Math.Max(1, maxChars);
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            var candidate = sel.Clone();
+            int moved = -candidate.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -mid);
+            if (moved > 0 && IsRangeInsideElement(candidate, focused))
+            {
+                best = candidate;
+                lo = Math.Min(mid, moved);
+                if (moved < mid) break;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return best;
+    }
+
+    // Strips invisible zero-width sentinels (\u200B ZWSP, \uFEFF ZWNBSP/BOM, \u200C/\u200D/\u2060)
+    // that Lexical, Slate, ProseMirror, and Quill insert into empty contenteditable paragraphs.
+    private static string StripInvisibleSentinels(string text)
+    {
+        bool hasSentinel = false;
+        foreach (char c in text)
+        {
+            if (c is '\u200B' or '\uFEFF' or '\u200C' or '\u200D' or '\u2060')
+            {
+                hasSentinel = true;
+                break;
+            }
+        }
+
+        if (!hasSentinel) return text;
+
+        var sb = new System.Text.StringBuilder(text.Length);
+        foreach (char c in text)
+        {
+            if (c is not ('\u200B' or '\uFEFF' or '\u200C' or '\u200D' or '\u2060'))
+                sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    // Per Microsoft UIA Edit/Document spec, NameProperty and HelpTextProperty carry the control's
+    // accessible label or placeholder hint, never user-typed text. If the entire text in focused
+    // equals one of its placeholder/label hints (e.g. "Zpráva"), reject it as placeholder text.
+    private static bool IsWholeControlPlaceholderText(
+        AutomationElement focused,
+        TextPatternRange sel,
+        TextPatternRange ctxRange,
+        TextPatternRange? docRange,
+        string cleaned)
+    {
+        string trimmed = cleaned.Trim();
+        if (trimmed.Length is 0 or > 160)
+            return false;
+
+        if (docRange is not null)
+        {
+            if (ctxRange.CompareEndpoints(TextPatternRangeEndpoint.Start, docRange, TextPatternRangeEndpoint.Start) > 0)
+                return false;
+
+            try
+            {
+                var after = docRange.Clone();
+                after.MoveEndpointByRange(TextPatternRangeEndpoint.Start, sel, TextPatternRangeEndpoint.End);
+                string tail = StripInvisibleSentinels(after.GetText(16));
+                if (!tail.AsSpan().Trim(" \t\r\n").IsEmpty)
+                    return false;
+            }
+            catch
+            {
+                // Ignore tail probe errors.
+            }
+        }
+
+        if (MatchesPlaceholderHint(trimmed, TryGetAriaPlaceholder(focused)) ||
+            MatchesPlaceholderHint(trimmed, TryGetStringProperty(focused, AutomationElement.HelpTextProperty)) ||
+            MatchesPlaceholderHint(trimmed, TryGetStringProperty(focused, AutomationElement.NameProperty)))
+        {
+            return true;
+        }
+
+        try
+        {
+            var parent = TreeWalker.ControlViewWalker.GetParent(focused);
+            if (parent is not null &&
+                (MatchesPlaceholderHint(trimmed, TryGetAriaPlaceholder(parent)) ||
+                 MatchesPlaceholderHint(trimmed, TryGetStringProperty(parent, AutomationElement.HelpTextProperty))))
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // Parent lookup is optional.
+        }
+
+        return false;
+    }
+
+    private static bool MatchesPlaceholderHint(string candidateText, string? hint)
+    {
+        if (string.IsNullOrWhiteSpace(hint))
+            return false;
+
+        ReadOnlySpan<char> a = candidateText.AsSpan().Trim();
+        ReadOnlySpan<char> b = hint.AsSpan().Trim();
+        if (a.IsEmpty || b.IsEmpty)
+            return false;
+
+        if (a.Equals(b, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        ReadOnlySpan<char> aCore = a.TrimEnd(".… ");
+        ReadOnlySpan<char> bCore = b.TrimEnd(".… ");
+        return aCore.Length >= 3 && aCore.Equals(bCore, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TryGetStringProperty(AutomationElement el, AutomationProperty? prop)
+    {
+        if (prop is null) return null;
+        try
+        {
+            return el.GetCurrentPropertyValue(prop, true) as string;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? TryGetAriaPlaceholder(AutomationElement el)
+    {
+        string? raw = TryGetStringProperty(el, AriaPropertiesProperty);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        // Format: "multiline=true;placeholder=Zpráva;readonly=false" with '\;' escaping.
+        int i = 0;
+        while (i < raw.Length)
+        {
+            int start = i;
+            bool escaped = false;
+            while (i < raw.Length)
+            {
+                char c = raw[i];
+                if (escaped) { escaped = false; i++; continue; }
+                if (c == '\\') { escaped = true; i++; continue; }
+                if (c == ';') break;
+                i++;
+            }
+
+            ReadOnlySpan<char> pair = raw.AsSpan(start, i - start).Trim();
+            if (pair.StartsWith("placeholder=", StringComparison.OrdinalIgnoreCase))
+            {
+                string val = pair["placeholder=".Length..].ToString().Replace("\\;", ";").Replace("\\\\", "\\").Trim();
+                return val.Length > 0 ? val : null;
+            }
+
+            i++; // skip ';'
+        }
+
+        return null;
+    }
+
+    // Overlaid CSS ::before or position:absolute placeholders sit visually on top of and to the
+    // right of the empty caret at offset 0, whereas genuine LTR text before the caret always ends
+    // at or to the left of the caret on the active line.
+    private static bool IsOverlaidRightOfCaret(TextPatternRange ctxRange, Rect caretRect, string text)
+    {
+        foreach (char c in text)
+        {
+            if (c is >= '\u0590' and <= '\u08FF')
+                return false; // Skip LTR geometry assumption for RTL scripts.
+        }
+
+        try
+        {
+            Rect[] rects = ctxRange.GetBoundingRectangles();
+            if (rects is not { Length: > 0 })
+                return false;
+
+            Rect last = rects[^1];
+            if (last.IsEmpty || last.Width <= 4)
+                return false;
+
+            double lineTol = Math.Max(10, caretRect.Height * 0.75);
+            bool sameLine = Math.Abs(last.Top - caretRect.Top) <= lineTol;
+            return sameLine && last.Right > caretRect.Right + 6;
         }
         catch
         {

@@ -1984,11 +1984,44 @@ public sealed class TypingCoordinator : IDisposable
             _session.BufferText.Length == 0 &&
             !string.IsNullOrEmpty(probe.ContextBeforeCaret))
         {
+            // Prime word/LM context silently for the user's next keystroke without
+            // popping open an unsolicited suggestion overlay on passive mouse clicks
+            // or window focus switches (Alt+Space explicitly summons when desired).
             _session.SetBufferFromExternalContext(probe.ContextBeforeCaret);
-            SchedulePrediction();
+            RefreshPassiveDraftGuardAsync();
         }
 
         CaretUpdated?.Invoke(probe);
+    }
+
+    private void RefreshPassiveDraftGuardAsync()
+    {
+        if (!_protoChatSendGuard && !_protoDraftReview)
+        {
+            _draftHasUnreviewedTypos = false;
+            return;
+        }
+
+        string fullBuffer = _session.BufferText;
+        string reviewedSnap = _reviewedDraftSnapshot;
+        if (string.IsNullOrWhiteSpace(fullBuffer) || fullBuffer == reviewedSnap)
+        {
+            _draftHasUnreviewedTypos = false;
+            return;
+        }
+
+        long gen = Volatile.Read(ref _predictGeneration);
+        _ = Task.Run(() =>
+        {
+            if (Volatile.Read(ref _predictGeneration) != gen) return;
+            var issues = _engine.ScanDraft(fullBuffer, includeTrailingPartialWord: true);
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (Volatile.Read(ref _predictGeneration) != gen || _paused || _isPassword || _isExcludedApp || _isSnoozedApp)
+                    return;
+                _draftHasUnreviewedTypos = issues.Count > 0;
+            });
+        });
     }
 
     private void SchedulePrediction(bool forceReveal = false)
