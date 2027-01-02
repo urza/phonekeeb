@@ -39,6 +39,7 @@ public static class Win32Interop
     public const int VK_SHIFT = 0x10;
     public const int VK_CONTROL = 0x11;
     public const int VK_MENU = 0x12;
+    public const int VK_PAUSE = 0x13;
     public const int VK_CAPITAL = 0x14;
     public const int VK_ESCAPE = 0x1B;
     public const int VK_SPACE = 0x20;
@@ -50,15 +51,41 @@ public static class Win32Interop
     public const int VK_UP = 0x26;
     public const int VK_RIGHT = 0x27;
     public const int VK_DOWN = 0x28;
+    public const int VK_SNAPSHOT = 0x2C;
+    public const int VK_INSERT = 0x2D;
     public const int VK_DELETE = 0x2E;
     public const int VK_LWIN = 0x5B;
     public const int VK_RWIN = 0x5C;
+    public const int VK_APPS = 0x5D;
+    public const int VK_NUMPAD0 = 0x60;
+    public const int VK_NUMPAD9 = 0x69;
+    public const int VK_MULTIPLY = 0x6A;
+    public const int VK_ADD = 0x6B;
+    public const int VK_SUBTRACT = 0x6D;
+    public const int VK_DECIMAL = 0x6E;
+    public const int VK_DIVIDE = 0x6F;
+    public const int VK_F1 = 0x70;
+    public const int VK_F12 = 0x7B;
+    public const int VK_F13 = 0x7C;
+    public const int VK_F24 = 0x87;
     public const int VK_LSHIFT = 0xA0;
     public const int VK_RSHIFT = 0xA1;
     public const int VK_LCONTROL = 0xA2;
     public const int VK_RCONTROL = 0xA3;
     public const int VK_LMENU = 0xA4;
     public const int VK_RMENU = 0xA5;
+    public const int VK_OEM_1 = 0xBA;      // ';:'
+    public const int VK_OEM_PLUS = 0xBB;   // '=+'
+    public const int VK_OEM_COMMA = 0xBC;  // ',<'
+    public const int VK_OEM_MINUS = 0xBD;  // '-_'
+    public const int VK_OEM_PERIOD = 0xBE; // '.>'
+    public const int VK_OEM_2 = 0xBF;      // '/?'
+    public const int VK_OEM_3 = 0xC0;      // '`~'
+    public const int VK_OEM_4 = 0xDB;      // '[{'
+    public const int VK_OEM_5 = 0xDC;      // '\|'
+    public const int VK_OEM_6 = 0xDD;      // ']}'
+    public const int VK_OEM_7 = 0xDE;      // ''"'
+    public const int VK_OEM_102 = 0xE2;    // ISO '\' / '<>'
 
     // Distinct marker tagged onto SendInput events so our hook never re-processes our own output.
     public static readonly IntPtr InjectedTag = new(0x504B4231); // "PKB1"
@@ -366,9 +393,11 @@ public static class Win32Interop
         string text,
         bool releaseAltFirst,
         bool restoreAltAfter = false,
+        bool releaseCtrlFirst = false,
+        bool restoreCtrlAfter = false,
         int forwardDeletes = 0)
     {
-        var inputs = new List<INPUT>((backspaces + forwardDeletes) * 2 + text.Length * 2 + 12);
+        var inputs = new List<INPUT>((backspaces + forwardDeletes) * 2 + text.Length * 2 + 18);
 
         void AddVk(ushort vk, bool keyUp)
         {
@@ -436,6 +465,17 @@ public static class Win32Interop
             if (IsKeyDown(VK_MENU)) AddVk(VK_MENU, keyUp: true);
         }
 
+        // Release physically held Ctrl when triggered by a Ctrl chord (or before VK_BACK / VK_DELETE)
+        // so target apps never interpret injected deletes as Ctrl+Backspace/Ctrl+Delete whole-word
+        // deletes or treat inserted text as a Ctrl shortcut.
+        bool shouldReleaseCtrl = releaseCtrlFirst || backspaces > 0 || forwardDeletes > 0;
+        bool lCtrlHeld = shouldReleaseCtrl && IsKeyDown(VK_LCONTROL);
+        bool rCtrlHeld = shouldReleaseCtrl && IsKeyDown(VK_RCONTROL);
+        if (lCtrlHeld) AddVk(VK_LCONTROL, keyUp: true);
+        if (rCtrlHeld) AddVk(VK_RCONTROL, keyUp: true);
+        if (shouldReleaseCtrl && (lCtrlHeld || rCtrlHeld) && IsKeyDown(VK_CONTROL))
+            AddVk(VK_CONTROL, keyUp: true);
+
         // If Shift is physically held (for example snapping '?' or '!' over an auto-space),
         // briefly release Shift around VK_BACK / VK_DELETE so every app treats them as plain
         // delete keys (and never as Shift+Delete Cut), then restore Shift immediately.
@@ -463,6 +503,12 @@ public static class Win32Interop
 
         if (lShiftHeld) AddVk(VK_LSHIFT, keyUp: false);
         if (rShiftHeld) AddVk(VK_RSHIFT, keyUp: false);
+
+        if (restoreCtrlAfter && (lCtrlHeld || rCtrlHeld))
+        {
+            if (lCtrlHeld) AddVk(VK_LCONTROL, keyUp: false);
+            if (rCtrlHeld) AddVk(VK_RCONTROL, keyUp: false);
+        }
 
         // When keeping Alt held for rapid multi-emoji insertion (hold Alt, tap 2, 2, 2),
         // restore physical Alt state and re-mask with 0xE8 so releasing Alt later still
@@ -546,26 +592,60 @@ public static class Win32Interop
         _ = SendInput(2, arr, Marshal.SizeOf<INPUT>());
     }
 
+    public static void ReleaseCtrlKeys()
+    {
+        var inputs = new List<INPUT>(3);
+        void AddUp(ushort vk)
+        {
+            inputs.Add(new INPUT
+            {
+                type = INPUT_KEYBOARD,
+                U = new InputUnion
+                {
+                    ki = new KEYBDINPUT
+                    {
+                        wVk = vk,
+                        wScan = 0,
+                        dwFlags = KEYEVENTF_KEYUP,
+                        dwExtraInfo = InjectedTag,
+                    },
+                },
+            });
+        }
+
+        if (IsKeyDown(VK_LCONTROL)) AddUp(VK_LCONTROL);
+        if (IsKeyDown(VK_RCONTROL)) AddUp(VK_RCONTROL);
+        if (IsKeyDown(VK_CONTROL)) AddUp(VK_CONTROL);
+
+        if (inputs.Count > 0)
+        {
+            var arr = inputs.ToArray();
+            _ = SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
+        }
+    }
+
     // Paces larger multi-word or whole-paragraph replacements in 50-key batches so
     // Chromium/Electron chat apps (Signal, Discord) never drop events on 200+ char rewrites,
     // without touching or polluting the user's clipboard.
-    public static void SendChunkedTextReplacement(int backspaces, string text, bool releaseAltFirst)
+    public static void SendChunkedTextReplacement(int backspaces, string text, bool releaseAltFirst, bool releaseCtrlFirst = false)
     {
         if (backspaces <= 65 && text.Length <= 85)
         {
-            SendTextReplacement(backspaces, text, releaseAltFirst);
+            SendTextReplacement(backspaces, text, releaseAltFirst, releaseCtrlFirst: releaseCtrlFirst);
             return;
         }
 
         if (releaseAltFirst)
             MaskAltMenuActivation(releaseAlt: true);
+        if (releaseCtrlFirst || IsKeyDown(VK_LCONTROL) || IsKeyDown(VK_RCONTROL))
+            ReleaseCtrlKeys();
 
         const int chunkSize = 50;
         int remBack = backspaces;
         while (remBack > 0)
         {
             int step = Math.Min(chunkSize, remBack);
-            SendTextReplacement(step, "", releaseAltFirst: false);
+            SendTextReplacement(step, "", releaseAltFirst: false, releaseCtrlFirst: false);
             remBack -= step;
             if (remBack > 0) Thread.Sleep(3);
         }
@@ -577,7 +657,7 @@ public static class Win32Interop
             // Keep UTF-16 surrogate pairs together across chunk boundaries.
             if (pos + len < text.Length && char.IsHighSurrogate(text[pos + len - 1]))
                 len++;
-            SendTextReplacement(0, text.Substring(pos, len), releaseAltFirst: false);
+            SendTextReplacement(0, text.Substring(pos, len), releaseAltFirst: false, releaseCtrlFirst: false);
             pos += len;
             if (pos < text.Length) Thread.Sleep(3);
         }

@@ -106,7 +106,8 @@ internal sealed class PopupListWindow : OverlayWindowBase, IPrototypeWindow
         _snoozeBtn = BuildSnoozeCloseButton(
             () => _palette,
             () => _coordinator.SnoozeCurrentTargetApp(),
-            out _snoozeGlyph);
+            out _snoozeGlyph,
+            BuildSnoozeTooltip);
         _snoozeBtn.Margin = new Thickness(6, 0, -4, 0);
 
         var rightHeader = new StackPanel
@@ -135,7 +136,7 @@ internal sealed class PopupListWindow : OverlayWindowBase, IPrototypeWindow
         };
         _footerText = new TextBlock
         {
-            Text = "Tab accept · Alt+↑↓ move · Esc close",
+            Text = BuildFooterHint(),
             FontSize = 10,
             Opacity = 0.78,
         };
@@ -155,7 +156,38 @@ internal sealed class PopupListWindow : OverlayWindowBase, IPrototypeWindow
             out _specularLine);
 
         OverlayActiveChanged += active => VisibilityChanged?.Invoke(active);
+        _coordinator.ShortcutsChanged += () =>
+        {
+            _footerText.Text = BuildFooterHint();
+            if (IsOverlayActive)
+            {
+                UpdateHeader(_lastSnapshot);
+                RebuildRows(_lastSnapshot);
+            }
+        };
         ApplyPalette(palette);
+    }
+
+    private string BuildSnoozeTooltip()
+    {
+        var sc = _coordinator.Shortcuts;
+        string wake = sc.Display(sc.SummonOverlay);
+        return string.IsNullOrEmpty(wake)
+            ? $"Snooze in this app ({sc.FormatSnoozeHint()})"
+            : $"Snooze in this app ({sc.FormatSnoozeHint()} · {wake} to wake)";
+    }
+
+    private string BuildFooterHint()
+    {
+        var sc = _coordinator.Shortcuts;
+        var parts = new List<string>(3);
+        string accept = sc.Compact(sc.AcceptSuggestion);
+        if (!string.IsNullOrEmpty(accept)) parts.Add($"{accept} accept");
+        string nav = sc.FormatPopupNavCompact();
+        if (!string.IsNullOrEmpty(nav)) parts.Add($"{nav} move");
+        string dismiss = sc.Compact(sc.DismissPopup);
+        if (!string.IsNullOrEmpty(dismiss)) parts.Add($"{dismiss} close");
+        return parts.Count > 0 ? string.Join(" · ", parts) : "Click to accept";
     }
 
     public void ApplyPalette(ThemePalette palette)
@@ -279,8 +311,9 @@ internal sealed class PopupListWindow : OverlayWindowBase, IPrototypeWindow
             ? _palette.TextStrongBrush
             : _palette.TextMutedBrush;
 
+        string emojiTag = _coordinator.Shortcuts.Compact(_coordinator.Shortcuts.QuickEmojis);
         _langLabel.Text = isEmoji
-            ? "Alt+M"
+            ? (string.IsNullOrEmpty(emojiTag) ? "EMOJI" : emojiTag)
             : snapshot.EnPercent >= 65
                 ? $"EN {snapshot.EnPercent}%"
                 : snapshot.CsPercent >= 65
@@ -399,6 +432,12 @@ internal sealed class PopupListWindow : OverlayWindowBase, IPrototypeWindow
                 Background = new SolidColorBrush(MediaColor.FromArgb(selected ? (byte)0xE6 : (byte)0x78, rowAccent.R, rowAccent.G, rowAccent.B)),
             };
 
+            var sc = _coordinator.Shortcuts;
+            string acceptBadge = sc.Compact(sc.AcceptSuggestion);
+            string pickBadge = sc.FormatQuickPickBadge(i + 1);
+            string badgeLabel = selected
+                ? (isActionable ? (string.IsNullOrEmpty(acceptBadge) ? pickBadge : acceptBadge) : "✓")
+                : (isActionable ? pickBadge : "✓");
             var keyBadge = new Border
             {
                 MinWidth = 26,
@@ -409,10 +448,8 @@ internal sealed class PopupListWindow : OverlayWindowBase, IPrototypeWindow
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(5, 0, 5, 0),
                 VerticalAlignment = VerticalAlignment.Center,
+                Visibility = string.IsNullOrEmpty(badgeLabel) ? Visibility.Collapsed : Visibility.Visible,
             };
-            string badgeLabel = selected
-                ? (isActionable ? "Tab" : "✓")
-                : (isActionable ? $"Alt+{i + 1}" : "✓");
             keyBadge.Child = new TextBlock
             {
                 Text = badgeLabel,

@@ -182,7 +182,8 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
         _snoozeBtn = BuildSnoozeCloseButton(
             () => _palette,
             () => _coordinator.SnoozeCurrentTargetApp(),
-            out _snoozeGlyph);
+            out _snoozeGlyph,
+            BuildSnoozeTooltip);
         _snoozeBtn.Margin = new Thickness(8, 0, -2, 0);
 
         rightGroup.Children.Add(barHost);
@@ -242,7 +243,20 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
         };
 
         OverlayActiveChanged += active => VisibilityChanged?.Invoke(active);
+        _coordinator.ShortcutsChanged += () =>
+        {
+            if (_isModeActive) RebuildGrid(_lastSnapshot);
+        };
         ApplyPalette(palette);
+    }
+
+    private string BuildSnoozeTooltip()
+    {
+        var sc = _coordinator.Shortcuts;
+        string wake = sc.Display(sc.SummonOverlay);
+        return string.IsNullOrEmpty(wake)
+            ? $"Snooze in this app ({sc.FormatSnoozeHint()})"
+            : $"Snooze in this app ({sc.FormatSnoozeHint()} · {wake} to wake)";
     }
 
     public void ActivateMode(CaretProbeResult? probe)
@@ -357,7 +371,8 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
         bool isEmoji = snapshot.TopKind == SuggestionKind.Emoji;
         if (isEmoji)
         {
-            _echoText.Text = "Quick emojis (Alt+M)";
+            string emojiKey = _coordinator.Shortcuts.Display(_coordinator.Shortcuts.QuickEmojis);
+            _echoText.Text = string.IsNullOrEmpty(emojiKey) ? "Quick emojis" : $"Quick emojis ({emojiKey})";
             _echoText.Foreground = _palette.TextStrongBrush;
         }
         else if (!string.IsNullOrEmpty(snapshot.Prefix))
@@ -534,6 +549,8 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
                 ? new SolidColorBrush(MediaColor.FromArgb(0x70, accent.R, accent.G, accent.B))
                 : MediaBrushes.Transparent;
 
+            var sc = _coordinator.Shortcuts;
+            string emojiKeyTip = sc.Display(sc.QuickEmojis);
             var chip = new Border
             {
                 Margin = new Thickness(3),
@@ -544,7 +561,7 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
                 ClipToBounds = true,
                 Cursor = WpfCursors.Hand,
                 ToolTip = isEmoji
-                    ? $"Quick emoji {item.Word} · Alt+M"
+                    ? (string.IsNullOrEmpty(emojiKeyTip) ? $"Quick emoji {item.Word}" : $"Quick emoji {item.Word} · {emojiKeyTip}")
                     : (item.Verbatim ? "Verbatim input" : $"{item.Word} · {item.Prob * 100:F1}%"),
             };
 
@@ -553,6 +570,12 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
             contentRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             contentRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             contentRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            string acceptBadge = sc.Compact(sc.AcceptSuggestion);
+            string pickBadge = sc.FormatQuickPickBadge(i + 1);
+            string badgeText = isTop
+                ? (isActionable ? (string.IsNullOrEmpty(acceptBadge) ? pickBadge : acceptBadge) : "✓")
+                : (isActionable ? pickBadge : "✓");
 
             var kbdBadge = new Border
             {
@@ -563,12 +586,11 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
                 Padding = new Thickness(4, 1, 4, 1),
                 Margin = new Thickness(0, 0, 6, 0),
                 VerticalAlignment = VerticalAlignment.Center,
+                Visibility = string.IsNullOrEmpty(badgeText) ? Visibility.Collapsed : Visibility.Visible,
             };
             kbdBadge.Child = new TextBlock
             {
-                Text = isTop
-                    ? (isActionable ? "Tab" : "✓")
-                    : (isActionable ? $"Alt+{i + 1}" : "✓"),
+                Text = badgeText,
                 FontSize = 9.5,
                 FontWeight = FontWeights.SemiBold,
                 FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
