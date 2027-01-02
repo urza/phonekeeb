@@ -85,7 +85,8 @@ internal sealed class CaretPillWindow : OverlayWindowBase, IPrototypeWindow
         _snoozeBtn = BuildSnoozeCloseButton(
             () => _palette,
             () => _coordinator.SnoozeCurrentTargetApp(),
-            out _snoozeGlyph);
+            out _snoozeGlyph,
+            BuildSnoozeTooltip);
         _snoozeBtn.Margin = new Thickness(5, 0, -3, 0);
 
         contentRow.Children.Add(_statusDot);
@@ -111,7 +112,20 @@ internal sealed class CaretPillWindow : OverlayWindowBase, IPrototypeWindow
         };
 
         OverlayActiveChanged += active => VisibilityChanged?.Invoke(active);
+        _coordinator.ShortcutsChanged += () =>
+        {
+            if (IsOverlayActive) RebuildChips(_lastSnapshot);
+        };
         ApplyPalette(palette);
+    }
+
+    private string BuildSnoozeTooltip()
+    {
+        var sc = _coordinator.Shortcuts;
+        string wake = sc.Display(sc.SummonOverlay);
+        return string.IsNullOrEmpty(wake)
+            ? $"Snooze in this app ({sc.FormatSnoozeHint()})"
+            : $"Snooze in this app ({sc.FormatSnoozeHint()} · {wake} to wake)";
     }
 
     public void ApplyPalette(ThemePalette palette)
@@ -141,7 +155,8 @@ internal sealed class CaretPillWindow : OverlayWindowBase, IPrototypeWindow
             return;
         }
 
-        _langTag.Text = isEmoji ? "Alt+M"
+        string emojiBadge = _coordinator.Shortcuts.Compact(_coordinator.Shortcuts.QuickEmojis);
+        _langTag.Text = isEmoji ? (string.IsNullOrEmpty(emojiBadge) ? "EMOJI" : emojiBadge)
             : snapshot.EnPercent >= 65 ? "EN"
             : snapshot.CsPercent >= 65 ? "CS"
             : "EN·CS";
@@ -266,30 +281,37 @@ internal sealed class CaretPillWindow : OverlayWindowBase, IPrototypeWindow
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            // Never display "Tab" when chip #0 is already identical to the typed prefix;
-            // show a quiet "✓" instead so the badge always matches actual Tab interception.
+            var sc = _coordinator.Shortcuts;
+            string acceptBadge = sc.Compact(sc.AcceptSuggestion);
+            string pickBadge = sc.FormatQuickPickBadge(i + 1);
+            // Never display the accept key when a chip is already identical to the typed prefix;
+            // show a quiet "✓" instead so the badge always matches actual key interception.
             string keyText = isTop
-                ? (isActionable ? "Tab" : "✓")
-                : (isActionable ? $"Alt+{i + 1}" : "✓");
-            var keyBadge = new Border
+                ? (isActionable ? (string.IsNullOrEmpty(acceptBadge) ? pickBadge : acceptBadge) : "✓")
+                : (isActionable ? pickBadge : "✓");
+            if (!string.IsNullOrEmpty(keyText))
             {
-                CornerRadius = new CornerRadius(4),
-                Background = isTopActive
-                    ? new SolidColorBrush(MediaColor.FromArgb(0x24, topKeyColor.R, topKeyColor.G, topKeyColor.B))
-                    : _palette.KeyBadgeBgBrush,
-                Padding = new Thickness(4, 1, 4, 1),
-                Margin = new Thickness(0, 0, 5, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            keyBadge.Child = new TextBlock
-            {
-                Text = keyText,
-                FontSize = 9.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = isTopActive ? new SolidColorBrush(topKeyColor) : _palette.TextMutedBrush,
-                FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
-                Opacity = isTopActive ? 0.98 : 0.75,
-            };
+                var keyBadge = new Border
+                {
+                    CornerRadius = new CornerRadius(4),
+                    Background = isTopActive
+                        ? new SolidColorBrush(MediaColor.FromArgb(0x24, topKeyColor.R, topKeyColor.G, topKeyColor.B))
+                        : _palette.KeyBadgeBgBrush,
+                    Padding = new Thickness(4, 1, 4, 1),
+                    Margin = new Thickness(0, 0, 5, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                keyBadge.Child = new TextBlock
+                {
+                    Text = keyText,
+                    FontSize = 9.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = isTopActive ? new SolidColorBrush(topKeyColor) : _palette.TextMutedBrush,
+                    FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+                    Opacity = isTopActive ? 0.98 : 0.75,
+                };
+                row.Children.Add(keyBadge);
+            }
 
             UIElement contentVisual = isEmoji
                 ? TwemojiRenderer.CreateVisual(item.Word, sizeDip: 19, _palette.TextStrongBrush)
@@ -307,7 +329,6 @@ internal sealed class CaretPillWindow : OverlayWindowBase, IPrototypeWindow
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 };
 
-            row.Children.Add(keyBadge);
             row.Children.Add(contentVisual);
             chip.Child = row;
 

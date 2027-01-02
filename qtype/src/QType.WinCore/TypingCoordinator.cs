@@ -36,6 +36,12 @@ public sealed record SnoozedAppInfo(
     public TimeSpan Remaining => ExpiresUtc > DateTime.UtcNow ? (ExpiresUtc - DateTime.UtcNow) : TimeSpan.Zero;
 }
 
+public enum ShortcutCaptureMode
+{
+    Chord,
+    ModifierOnly,
+}
+
 public sealed class TypingCoordinator : IDisposable
 {
     private const int MaxLookbackTrailingChars = 48;
@@ -114,6 +120,28 @@ public sealed class TypingCoordinator : IDisposable
     private volatile CompiledShortcuts _shortcuts = new ShortcutConfig().Compile();
     private long _lastEscPressTick;
 
+    // Bitmasks for physically held F13..F24 keys (bit 0 = F13 .. bit 11 = F24).
+    private volatile uint _heldExtFMask;
+    private volatile uint _extFUsedInChordMask;
+    private volatile ShortcutCaptureSession? _captureSession;
+
+    private sealed class ShortcutCaptureSession(
+        ShortcutCaptureMode mode,
+        Action<string> onPreview,
+        Action<string> onCaptured,
+        Action onCancelled)
+    {
+        public ShortcutCaptureMode Mode { get; } = mode;
+        public Action<string> OnPreview { get; } = onPreview;
+        public Action<string> OnCaptured { get; } = onCaptured;
+        public Action OnCancelled { get; } = onCancelled;
+        public uint PendingExtFVk;
+        public bool ModCtrl;
+        public bool ModAlt;
+        public bool ModShift;
+        public uint ModExtFVk;
+    }
+
     // Fast volatile flags read inside WH_KEYBOARD_LL without locking or COM calls.
     private volatile int _predictionLimit;
     private volatile bool _supportVerticalNav;
@@ -133,7 +161,7 @@ public sealed class TypingCoordinator : IDisposable
     private volatile bool _undoAutoFixPending;
     private volatile bool _emojiMode;
     private volatile bool _physicalLeftAltDown;
-    private volatile bool _emojiInsertedWhileAltHeld;
+    private volatile bool _emojiInsertedWhilePickModHeld;
 
     public bool IsEmojiMode => _emojiMode;
 
@@ -220,6 +248,9 @@ public sealed class TypingCoordinator : IDisposable
     public event Action? PersonalOverridesChanged;
     public event Action? SnoozeStateChanged;
     public event Action<bool>? ActiveTargetSuppressedChanged;
+    public event Action? ShortcutsChanged;
+
+    public bool IsCapturingShortcut => _captureSession is not null;
 
     public TypingCoordinator(
         Dispatcher dispatcher,
@@ -295,7 +326,7 @@ public sealed class TypingCoordinator : IDisposable
         if (!visible)
         {
             _emojiMode = false;
-            _emojiInsertedWhileAltHeld = false;
+            _emojiInsertedWhilePickModHeld = false;
         }
     }
 
@@ -316,11 +347,12 @@ public sealed class TypingCoordinator : IDisposable
             ShowEmojiBar();
     }
 
-    public void ToggleEmojiMode()
+    public void ToggleEmojiMode(bool releaseAltFirst = false)
     {
         if (_paused || _isPassword || _isExcludedApp || _isSnoozedApp) return;
 
-        Win32Interop.MaskAltMenuActivation();
+        if (releaseAltFirst)
+            Win32Interop.MaskAltMenuActivation();
 
         if (_emojiMode)
         {
@@ -341,7 +373,7 @@ public sealed class TypingCoordinator : IDisposable
             CloseDraftReview(markReviewed: false);
 
         _emojiMode = true;
-        _emojiInsertedWhileAltHeld = false;
+        _emojiInsertedWhilePickModHeld = false;
         _selectedIndex = 0;
         _spaceAutoFixPending = false;
         _undoAutoFixPending = false;
@@ -373,10 +405,31 @@ public sealed class TypingCoordinator : IDisposable
 
     public void SetShortcuts(ShortcutConfig? config)
     {
-        var next = config ?? new ShortcutConfig();
-        next.Normalize();
+        var next = (config ?? new ShortcutConfig()).Clone();
         _shortcutConfig = next;
         _shortcuts = next.Compile();
+        _heldExtFMask = 0;
+        _extFUsedInChordMask = 0;
+        ShortcutsChanged?.Invoke();
+    }
+
+    public void BeginShortcutCapture(
+        ShortcutCaptureMode mode,
+        Action<string> onPreview,
+        Action<string> onCaptured,
+        Action onCancelled)
+    {
+        CancelShortcutCapture(notify: false);
+        _heldExtFMask = 0;
+        _extFUsedInChordMask = 0;
+        _captureSession = new ShortcutCaptureSession(mode, onPreview, onCaptured, onCancelled);
+    }
+
+    public void CancelShortcutCapture(bool notify = false)
+    {
+        var prev = Interlocked.Exchange(ref _captureSession, null);
+        if (prev is not null && notify)
+            _dispatcher.BeginInvoke(prev.OnCancelled);
     }
 
     // Hard manual buffer reset (default Alt+Q): empties TextSession, resets neural caches,
@@ -484,10 +537,13 @@ public sealed class TypingCoordinator : IDisposable
         RefreshForegroundExclusion(_currentForegroundProcess.Length > 0 ? _currentForegroundProcess : fgProc, fg);
         SnoozeStateChanged?.Invoke();
 
-        string wakeKey = _shortcutConfig.SummonOverlay;
+        string wakeKey = _shortcutConfig.Display(_shortcutConfig.SummonOverlay);
+        string wakeHint = !string.IsNullOrEmpty(wakeKey)
+            ? $"Press {wakeKey} anytime to bring qtype back"
+            : "Use the tray menu or Settings to wake qtype";
         OverlayWindowBase.ShowLaunchToast(
             $"Snoozed in {target} ({minutes}m)",
-            $"Press {wakeKey} anytime to bring qtype back",
+            wakeHint,
             ThemePalette.Create(ThemePreference.Auto, GlassLevel.Frosted86),
             System.Windows.Media.Color.FromRgb(0xF5, 0xA6, 0x23));
     }
@@ -841,7 +897,26 @@ public sealed class TypingCoordinator : IDisposable
         }
     }
 
-    public void AcceptSuggestion(int index, bool releaseAltFirst = false)
+    private bool IsQuickPickModifierPhysicallyHeld()
+    {
+        var mod = _shortcuts.QuickPickModifier;
+        if (!mod.Valid) return false;
+        if (mod.ExtFVk != 0 && (_heldExtFMask & CompiledChord.ExtFKeyBit(mod.ExtFVk)) == 0)
+            return false;
+        if (mod.Alt && !(_physicalLeftAltDown || Win32Interop.IsKeyDown(Win32Interop.VK_LMENU) || Win32Interop.IsKeyDown(Win32Interop.VK_RMENU) || Win32Interop.IsKeyDown(Win32Interop.VK_MENU)))
+            return false;
+        if (mod.Ctrl && !(Win32Interop.IsKeyDown(Win32Interop.VK_LCONTROL) || Win32Interop.IsKeyDown(Win32Interop.VK_RCONTROL) || Win32Interop.IsKeyDown(Win32Interop.VK_CONTROL)))
+            return false;
+        if (mod.Shift && !(Win32Interop.IsKeyDown(Win32Interop.VK_LSHIFT) || Win32Interop.IsKeyDown(Win32Interop.VK_RSHIFT) || Win32Interop.IsKeyDown(Win32Interop.VK_SHIFT)))
+            return false;
+        return true;
+    }
+
+    public void AcceptSuggestion(
+        int index,
+        bool releaseAltFirst = false,
+        bool releaseCtrlFirst = false,
+        bool invokedViaQuickPick = false)
     {
         var items = _currentSnapshot.Items;
         if (index < 0 || index >= items.Count) return;
@@ -850,26 +925,32 @@ public sealed class TypingCoordinator : IDisposable
         if (_currentSnapshot.TopKind == SuggestionKind.Emoji)
         {
             string emoji = chosen.Word;
-            bool keepOpenForAltRepeat = releaseAltFirst && _physicalLeftAltDown;
+            bool keepOpenForRepeat = invokedViaQuickPick && IsQuickPickModifierPhysicallyHeld();
             _autoSpacePending = false;
             _session.ApplyReplacementToBuffer(0, emoji);
             _session.ClearAutoFix();
 
-            if (keepOpenForAltRepeat)
+            if (keepOpenForRepeat)
             {
-                _emojiInsertedWhileAltHeld = true;
-                Win32Interop.SendTextReplacement(0, emoji, releaseAltFirst: true, restoreAltAfter: true);
+                _emojiInsertedWhilePickModHeld = true;
+                Win32Interop.SendTextReplacement(
+                    0,
+                    emoji,
+                    releaseAltFirst: releaseAltFirst,
+                    restoreAltAfter: releaseAltFirst,
+                    releaseCtrlFirst: releaseCtrlFirst,
+                    restoreCtrlAfter: releaseCtrlFirst);
                 SuggestionAccepted?.Invoke(emoji, index, false);
                 _caretTracker.RequestProbe(includeContextSync: false);
                 return;
             }
 
             _emojiMode = false;
-            _emojiInsertedWhileAltHeld = false;
+            _emojiInsertedWhilePickModHeld = false;
             _selectedIndex = 0;
             ClearVolatileFlags();
 
-            Win32Interop.SendTextReplacement(0, emoji, releaseAltFirst);
+            Win32Interop.SendTextReplacement(0, emoji, releaseAltFirst, releaseCtrlFirst: releaseCtrlFirst);
             SuggestionAccepted?.Invoke(emoji, index, false);
             DismissRequested?.Invoke();
             _caretTracker.RequestProbe(includeContextSync: false);
@@ -914,7 +995,7 @@ public sealed class TypingCoordinator : IDisposable
         int deleteFromBuffer;
         if (!needLeadingSpace && string.Equals(word, parsed.Prefix, StringComparison.Ordinal))
         {
-            // When confirming an already-typed verbatim word via Alt+N, append the trailing space
+            // When confirming an already-typed verbatim word via quick-pick, append the trailing space
             // directly instead of backspacing and retyping the identical letters.
             toInsert = appendTrailingSpace ? " " : "";
             backspaces = 0;
@@ -934,7 +1015,7 @@ public sealed class TypingCoordinator : IDisposable
         _selectedIndex = 0;
         _autoSpacePending = appendTrailingSpace && _smartAutoSpaceSnap;
 
-        Win32Interop.SendTextReplacement(backspaces, toInsert, releaseAltFirst, forwardDeletes: forwardDeletes);
+        Win32Interop.SendTextReplacement(backspaces, toInsert, releaseAltFirst, releaseCtrlFirst: releaseCtrlFirst, forwardDeletes: forwardDeletes);
         SuggestionAccepted?.Invoke(word, index, false);
 
         if (shouldLearnUnknown && LearnPersonalWord(word, schedulePrediction: false))
@@ -956,7 +1037,7 @@ public sealed class TypingCoordinator : IDisposable
 
     // ---------------- Prototype 1: Lookback Retroactive Fix & Keep ----------------
 
-    public void ApplyLookbackFix(int candidateIndex = 0, bool releaseAltFirst = false)
+    public void ApplyLookbackFix(int candidateIndex = 0, bool releaseAltFirst = false, bool releaseCtrlFirst = false)
     {
         if (_activeLookback is not { } lb || candidateIndex < 0 || candidateIndex >= lb.Candidates.Count)
             return;
@@ -977,7 +1058,7 @@ public sealed class TypingCoordinator : IDisposable
         _session.ClearAutoFix();
         ClearActiveLookback();
 
-        Win32Interop.SendChunkedTextReplacement(backspaces, reinsert, releaseAltFirst);
+        Win32Interop.SendChunkedTextReplacement(backspaces, reinsert, releaseAltFirst, releaseCtrlFirst);
 
         if (_protoAudioTick)
             SoftTickPlayer.PlayAutoFixPip();
@@ -1304,7 +1385,7 @@ public sealed class TypingCoordinator : IDisposable
         Win32Interop.SendReturnKey();
     }
 
-    public void AcceptAllDraftFixes(bool releaseAltFirst = false)
+    public void AcceptAllDraftFixes(bool releaseAltFirst = false, bool releaseCtrlFirst = false)
     {
         if (_activeDraftReview is not { } state)
             return;
@@ -1334,7 +1415,7 @@ public sealed class TypingCoordinator : IDisposable
         CloseDraftReview(markReviewed: true);
         ClearActiveLookback();
 
-        Win32Interop.SendChunkedTextReplacement(backspaces, replacementTail, releaseAltFirst);
+        Win32Interop.SendChunkedTextReplacement(backspaces, replacementTail, releaseAltFirst, releaseCtrlFirst);
 
         if (_protoAudioTick)
             SoftTickPlayer.PlayAutoFixPip();
@@ -1349,7 +1430,7 @@ public sealed class TypingCoordinator : IDisposable
         _caretTracker.RequestProbe(includeContextSync: false);
     }
 
-    public void AcceptSingleDraftFix(int issueIndex, int candidateIndex = 0, bool releaseAltFirst = false)
+    public void AcceptSingleDraftFix(int issueIndex, int candidateIndex = 0, bool releaseAltFirst = false, bool releaseCtrlFirst = false)
     {
         if (_activeDraftReview is not { } state || issueIndex < 0 || issueIndex >= state.Issues.Count)
             return;
@@ -1378,7 +1459,7 @@ public sealed class TypingCoordinator : IDisposable
         _session.ApplyReplacementToBuffer(deleteStrChars, replacementTail);
         _session.ClearAutoFix();
 
-        Win32Interop.SendChunkedTextReplacement(backspaces, replacementTail, releaseAltFirst);
+        Win32Interop.SendChunkedTextReplacement(backspaces, replacementTail, releaseAltFirst, releaseCtrlFirst);
 
         if (_protoAudioTick)
             SoftTickPlayer.PlayAutoFixPip();
@@ -1439,10 +1520,18 @@ public sealed class TypingCoordinator : IDisposable
 
         var info = Marshal.PtrToStructure<Win32Interop.KBDLLHOOKSTRUCT>(lParam);
 
-        // Ignore our own SendInput injections and any other synthetic input.
-        if ((info.flags & Win32Interop.LLKHF_INJECTED) != 0 ||
-            (info.flags & Win32Interop.LLKHF_LOWER_IL_INJECTED) != 0 ||
-            info.dwExtraInfo == Win32Interop.InjectedTag)
+        // Always ignore our own SendInput injections.
+        if (info.dwExtraInfo == Win32Interop.InjectedTag)
+            return Win32Interop.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+
+        uint vk = info.vkCode;
+        bool isExtF = CompiledChord.IsExtendedFKey(vk);
+
+        // Ignore synthetic input from other tools, EXCEPT F13..F24 so software remappers
+        // (PowerToys, Kanata, AutoHotkey) mapping CapsLock or thumb keys to F13..F24 work seamlessly.
+        if (!isExtF &&
+            ((info.flags & Win32Interop.LLKHF_INJECTED) != 0 ||
+             (info.flags & Win32Interop.LLKHF_LOWER_IL_INJECTED) != 0))
         {
             return Win32Interop.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
         }
@@ -1450,24 +1539,54 @@ public sealed class TypingCoordinator : IDisposable
         int msg = wParam.ToInt32();
         bool isKeyDown = msg is Win32Interop.WM_KEYDOWN or Win32Interop.WM_SYSKEYDOWN;
         bool isKeyUp = msg is Win32Interop.WM_KEYUP or Win32Interop.WM_SYSKEYUP;
-        uint vk = info.vkCode;
+
+        // Interactive hook-level shortcut capture for ShortcutsWindow.
+        if (_captureSession is { } capture)
+        {
+            if (isKeyDown || isKeyUp)
+            {
+                if (HandleShortcutCaptureEvent(capture, vk, isKeyDown, isKeyUp, info.flags))
+                    return (IntPtr)1;
+            }
+            return Win32Interop.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        }
+
+        var sc = _shortcuts;
+        uint extBit = CompiledChord.ExtFKeyBit(vk);
 
         if (isKeyUp)
         {
             if (vk is Win32Interop.VK_LMENU or Win32Interop.VK_MENU)
-            {
                 _physicalLeftAltDown = false;
-                if (_emojiMode && _emojiInsertedWhileAltHeld)
+
+            if (extBit != 0)
+            {
+                bool wasHeld = (_heldExtFMask & extBit) != 0;
+                bool usedInChord = (_extFUsedInChordMask & extBit) != 0;
+                _heldExtFMask &= ~extBit;
+                _extFUsedInChordMask &= ~extBit;
+
+                // If this F13..F24 key is used BOTH as a held modifier and as a bare tap binding,
+                // fire the bare binding on release when no chord used it while held.
+                if (wasHeld && !usedInChord &&
+                    (sc.UsedExtFModifierMask & extBit) != 0 &&
+                    (sc.UsedExtFStandaloneMask & extBit) != 0)
                 {
-                    _emojiMode = false;
-                    _emojiInsertedWhileAltHeld = false;
-                    _overlayVisible = false;
-                    _dispatcher.BeginInvoke(() =>
-                    {
-                        ClearVolatileFlags();
-                        DismissRequested?.Invoke();
-                    });
+                    _ = TryDispatchConfiguredChord(sc, vk, ctrl: false, alt: false, shift: false, win: false, heldExtF: 0, isDualRoleKeyUp: true);
                 }
+            }
+
+            if (_emojiMode && _emojiInsertedWhilePickModHeld &&
+                IsReleasedKeyQuickPickModifier(vk, sc.QuickPickModifier))
+            {
+                _emojiMode = false;
+                _emojiInsertedWhilePickModHeld = false;
+                _overlayVisible = false;
+                _dispatcher.BeginInvoke(() =>
+                {
+                    ClearVolatileFlags();
+                    DismissRequested?.Invoke();
+                });
             }
 
             lock (_swallowLock)
@@ -1488,70 +1607,38 @@ public sealed class TypingCoordinator : IDisposable
         if (IsModifierVk(vk))
             return Win32Interop.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
 
-        bool ctrl = Win32Interop.IsKeyDown(Win32Interop.VK_CONTROL) ||
-                    Win32Interop.IsKeyDown(Win32Interop.VK_LCONTROL) ||
-                    Win32Interop.IsKeyDown(Win32Interop.VK_RCONTROL);
+        bool lCtrl = Win32Interop.IsKeyDown(Win32Interop.VK_LCONTROL);
+        bool rCtrl = Win32Interop.IsKeyDown(Win32Interop.VK_RCONTROL);
+        bool ctrl = lCtrl || rCtrl || Win32Interop.IsKeyDown(Win32Interop.VK_CONTROL);
         bool shift = Win32Interop.IsKeyDown(Win32Interop.VK_SHIFT) ||
                      Win32Interop.IsKeyDown(Win32Interop.VK_LSHIFT) ||
                      Win32Interop.IsKeyDown(Win32Interop.VK_RSHIFT);
-        bool alt = _physicalLeftAltDown ||
+        bool lAlt = _physicalLeftAltDown || Win32Interop.IsKeyDown(Win32Interop.VK_LMENU);
+        bool rAlt = Win32Interop.IsKeyDown(Win32Interop.VK_RMENU);
+        bool alt = lAlt || rAlt ||
                    (info.flags & Win32Interop.LLKHF_ALTDOWN) != 0 ||
-                   Win32Interop.IsKeyDown(Win32Interop.VK_MENU) ||
-                   Win32Interop.IsKeyDown(Win32Interop.VK_LMENU);
+                   Win32Interop.IsKeyDown(Win32Interop.VK_MENU);
         bool win = Win32Interop.IsKeyDown(Win32Interop.VK_LWIN) ||
                    Win32Interop.IsKeyDown(Win32Interop.VK_RWIN);
+        // Czech and European layouts emit AltGr as synthetic LCtrl + RAlt.
+        bool isAltGr = rAlt && lCtrl && !lAlt && !rCtrl;
 
-        var sc = _shortcuts;
-
-        // Global Pause/Resume toggle (default Ctrl+Shift+Space).
-        if (sc.ToggleGlobalPause.Matches(vk, ctrl, alt, shift, win))
+        // If an F13..F24 key is configured as a held modifier (e.g. F13+Q, F13+1..9), track its
+        // held bit and swallow its keydown/auto-repeat so apps never see stray F13 events.
+        if (extBit != 0 && (sc.UsedExtFModifierMask & extBit) != 0 && !ctrl && !alt && !shift && !win)
         {
+            if ((_heldExtFMask & extBit) == 0)
+                _extFUsedInChordMask &= ~extBit;
+            _heldExtFMask |= extBit;
             SwallowKey(vk);
-            _dispatcher.BeginInvoke(TogglePaused);
             return (IntPtr)1;
         }
 
-        // Global Mode Cycle shortcut (default Ctrl+Shift+M).
-        if (sc.CycleDisplayMode.Matches(vk, ctrl, alt, shift, win))
-        {
-            SwallowKey(vk);
-            _dispatcher.BeginInvoke(() => CycleModeRequested?.Invoke());
-            return (IntPtr)1;
-        }
-
-        // Global Open Settings shortcut (default Ctrl+Shift+O).
-        if (sc.OpenSettings.Matches(vk, ctrl, alt, shift, win))
-        {
-            SwallowKey(vk);
-            _dispatcher.BeginInvoke(() => OpenSettingsRequested?.Invoke());
-            return (IntPtr)1;
-        }
-
-        if (_paused || _isPassword || _isExcludedApp || win)
-            return Win32Interop.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-
-        // Summon / Wake overlay shortcut (default Alt+Space; swallowed so Windows titlebar System Menu never pops).
-        // Evaluated before _isSnoozedApp so pressing Alt+Space immediately wakes a snoozed app.
-        if (sc.SummonOverlay.Matches(vk, ctrl, alt, shift, win))
-        {
-            SwallowKey(vk);
-            bool usedAlt = alt;
-            _dispatcher.BeginInvoke(() => SummonOverlayNow(releaseAltFirst: usedAlt));
-            return (IntPtr)1;
-        }
-
-        // Hard Context Reset shortcut (default Alt+Q; strict !ctrl leaves Czech AltGr+Q '\' intact).
-        if (sc.ResetContext.Matches(vk, ctrl, alt, shift, win))
-        {
-            SwallowKey(vk);
-            bool usedAlt = alt;
-            _dispatcher.BeginInvoke(() => ResetContextNow(showToast: true, releaseAltFirst: usedAlt));
-            return (IntPtr)1;
-        }
+        uint heldExtF = _heldExtFMask;
 
         // Double-Esc (Esc, Esc within DoubleEscWindowMs) temporarily snoozes qtype in the current app.
-        // Single Esc only swallows when a qtype popup is visible, so normal Esc in apps stays untouched.
-        if (vk == Win32Interop.VK_ESCAPE && !ctrl && !alt && !shift)
+        if (!_paused && !_isPassword && !_isExcludedApp && !win && !isAltGr &&
+            vk == Win32Interop.VK_ESCAPE && !ctrl && !alt && !shift && heldExtF == 0)
         {
             long nowTick = Environment.TickCount64;
             long prevEsc = Interlocked.Exchange(ref _lastEscPressTick, nowTick);
@@ -1559,55 +1646,8 @@ public sealed class TypingCoordinator : IDisposable
             {
                 Interlocked.Exchange(ref _lastEscPressTick, 0);
                 SwallowKey(vk);
-                _emojiMode = false;
-                _overlayVisible = false;
-                _lookbackActive = false;
-                _draftReviewVisible = false;
-                _spaceAutoFixPending = false;
-                _undoAutoFixPending = false;
-                _autoSpacePending = false;
+                ClearFlagsForSnooze();
                 _dispatcher.BeginInvoke(SnoozeCurrentTargetApp);
-                return (IntPtr)1;
-            }
-
-            // If Space auto-fix just replaced the user's word and they instinctively press Esc,
-            // revert back to their original word and suppress re-fixing it for this session.
-            if (_undoAutoFixPending)
-            {
-                SwallowKey(vk);
-                _undoAutoFixPending = false;
-                _emojiMode = false;
-                _overlayVisible = false;
-                _lookbackActive = false;
-                _spaceAutoFixPending = false;
-                _autoSpacePending = false;
-                _dispatcher.BeginInvoke(() =>
-                {
-                    PerformAutoFixUndo(reopenLookback: false);
-                    ClearActiveLookback();
-                    DismissRequested?.Invoke();
-                });
-                return (IntPtr)1;
-            }
-
-            if (_draftReviewVisible)
-            {
-                SwallowKey(vk);
-                _draftReviewVisible = false;
-                _spaceAutoFixPending = false;
-                _dispatcher.BeginInvoke(() => CloseDraftReview(markReviewed: true, suppressIssuesForSession: true));
-                return (IntPtr)1;
-            }
-
-            if (_overlayVisible || _lookbackActive)
-            {
-                SwallowKey(vk);
-                _emojiMode = false;
-                _overlayVisible = false;
-                _lookbackActive = false;
-                _spaceAutoFixPending = false;
-                _autoSpacePending = false;
-                _dispatcher.BeginInvoke(DismissPopupsAndIgnoreCurrentWord);
                 return (IntPtr)1;
             }
         }
@@ -1616,150 +1656,30 @@ public sealed class TypingCoordinator : IDisposable
             Interlocked.Exchange(ref _lastEscPressTick, 0);
         }
 
-        if (_isSnoozedApp)
+        if (!isAltGr && TryDispatchConfiguredChord(sc, vk, ctrl, alt, shift, win, heldExtF, isDualRoleKeyUp: false))
+        {
+            if (heldExtF != 0)
+                _extFUsedInChordMask |= heldExtF;
+            return (IntPtr)1;
+        }
+
+        if (_paused || _isPassword || _isExcludedApp || _isSnoozedApp || win)
             return Win32Interop.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-
-        // Prototype 3 manual Whole-Draft Typo Scan shortcut (default Ctrl+Shift+K).
-        if (sc.ScanDraft.Matches(vk, ctrl, alt, shift, win))
-        {
-            SwallowKey(vk);
-            _dispatcher.BeginInvoke(TriggerManualDraftScan);
-            return (IntPtr)1;
-        }
-
-        // Quick emojis toggle (default Alt+M; strict !ctrl leaves Czech AltGr untouched).
-        if (sc.QuickEmojis.Matches(vk, ctrl, alt, shift, win))
-        {
-            SwallowKey(vk);
-            _dispatcher.BeginInvoke(ToggleEmojiMode);
-            return (IntPtr)1;
-        }
-
-        // ---------------- Prototype 3 Active Draft Review / Send Guard Controls ----------------
-        if (_draftReviewVisible)
-        {
-            // Tab fixes all fixable typos in the draft at once.
-            if (vk == Win32Interop.VK_TAB && !ctrl && !alt && !shift)
-            {
-                SwallowKey(vk);
-                _dispatcher.BeginInvoke(() => AcceptAllDraftFixes(releaseAltFirst: false));
-                return (IntPtr)1;
-            }
-
-            // Second Enter while Draft Review / Send Guard is open sends the message as-is immediately.
-            if (vk == Win32Interop.VK_RETURN && !ctrl && !alt && !shift)
-            {
-                SwallowKey(vk);
-                _dispatcher.BeginInvoke(SendDraftAnywayFromGuard);
-                return (IntPtr)1;
-            }
-
-            // Alt+1..8 applies single typo fix #1..#8 (excluding Ctrl so Czech AltGr stays intact).
-            if (alt && !ctrl && !shift && vk is >= 0x31 and <= 0x38)
-            {
-                int idx = (int)(vk - 0x31);
-                if (idx < _draftIssueCount)
-                {
-                    SwallowKey(vk);
-                    _dispatcher.BeginInvoke(() => AcceptSingleDraftFix(idx, 0, releaseAltFirst: true));
-                    return (IntPtr)1;
-                }
-            }
-
-            // LearnWord chord (default Alt+L) learns/keeps the first listed word as legitimate personal vocabulary.
-            if (sc.LearnWord.Matches(vk, ctrl, alt, shift, win))
-            {
-                SwallowKey(vk);
-                bool usedAlt = alt;
-                _dispatcher.BeginInvoke(() => KeepDraftIssueWord(0, releaseAltFirst: usedAlt));
-                return (IntPtr)1;
-            }
-        }
-
-        // ---------------- Prototype 1 Lookback Retroactive Hotkeys ----------------
-        if (_lookbackActive)
-        {
-            // LookbackFix chord (default Alt+Backspace) reaches back across trailing words and fixes the flagged typo in place.
-            if (_lookbackHasFix && sc.LookbackFix.Matches(vk, ctrl, alt, shift, win))
-            {
-                SwallowKey(vk);
-                bool usedAlt = alt;
-                _dispatcher.BeginInvoke(() => ApplyLookbackFix(0, releaseAltFirst: usedAlt));
-                return (IntPtr)1;
-            }
-
-            // LearnWord chord (default Alt+L) adds the flagged word to personal-overrides.json so it never flags again.
-            if (sc.LearnWord.Matches(vk, ctrl, alt, shift, win))
-            {
-                SwallowKey(vk);
-                bool usedAlt = alt;
-                _dispatcher.BeginInvoke(() => LearnActiveLookbackWord(releaseAltFirst: usedAlt));
-                return (IntPtr)1;
-            }
-        }
-
-        // ---------------- Prototype 3 Enter-to-Send Guard in Chat Apps & Playground ----------------
-        if (vk == Win32Interop.VK_RETURN && !ctrl && !alt && !shift &&
-            _protoChatSendGuard && _isCurrentTargetChatOrPlayground && _draftHasUnreviewedTypos)
-        {
-            SwallowKey(vk);
-            _dispatcher.BeginInvoke(OpenSendGuardReview);
-            return (IntPtr)1;
-        }
-
-        // Intercept Tab when an actionable live autocomplete or quick emoji suggestion is visible.
-        if (vk == Win32Interop.VK_TAB && !ctrl && !alt && !shift && _overlayVisible && _hasActionableTop)
-        {
-            SwallowKey(vk);
-            _dispatcher.BeginInvoke(() => AcceptSuggestion(_selectedIndex, releaseAltFirst: false));
-            return (IntPtr)1;
-        }
-
-        // Intercept Alt+1..9 (strictly excluding Ctrl so Czech AltGr stays untouched).
-        if (alt && !ctrl && !shift && _overlayVisible && vk is >= 0x31 and <= 0x39)
-        {
-            int idx = (int)(vk - 0x31);
-            if (idx < _currentSuggestionCount)
-            {
-                SwallowKey(vk);
-                _dispatcher.BeginInvoke(() => AcceptSuggestion(idx, releaseAltFirst: true));
-                return (IntPtr)1;
-            }
-        }
-
-        // Optional vertical navigation via Alt+Up / Alt+Down (matches visual row direction
-        // when the vertical list flips bottom-to-top above the caret).
-        if (_supportVerticalNav && alt && !ctrl && !shift && _overlayVisible && _currentSuggestionCount > 1)
-        {
-            if (vk is Win32Interop.VK_DOWN or Win32Interop.VK_UP)
-            {
-                int delta = vk == Win32Interop.VK_DOWN ? 1 : -1;
-                if (_invertVerticalNav) delta = -delta;
-                SwallowKey(vk);
-                _dispatcher.BeginInvoke(() =>
-                {
-                    int count = Math.Max(1, _currentSnapshot.Items.Count);
-                    int next = (_selectedIndex + delta + count) % count;
-                    SelectIndex(next);
-                });
-                return (IntPtr)1;
-            }
-        }
 
         // Option 1: Smart auto-space handling right after accepting a suggestion.
         if (_autoSpacePending)
         {
             _autoSpacePending = false;
 
-            // Swallow duplicate Space typed out of desktop muscle memory right after Tab.
-            if (vk == Win32Interop.VK_SPACE && !ctrl && !alt && !shift)
+            // Swallow duplicate Space typed out of desktop muscle memory right after accepting.
+            if (vk == Win32Interop.VK_SPACE && !ctrl && !alt && !shift && heldExtF == 0)
             {
                 SwallowKey(vk);
                 return (IntPtr)1;
             }
 
             // Snap closing/clause punctuation (, . ; ! ? ) ] } and closing quotes) back over the inserted auto-space.
-            if (!ctrl && !alt)
+            if (!ctrl && !alt && heldExtF == 0)
             {
                 var (punctText, punctDead) = Win32Interop.TranslateKeyNonDestructive(vk, info.scanCode);
                 if (!punctDead && punctText.Length == 1 && _session.IsAutoSpaceSnapChar(punctText[0]))
@@ -1773,22 +1693,13 @@ public sealed class TypingCoordinator : IDisposable
             }
         }
 
-        // Prototype 2 (Two-Tier Space Auto-Fix) or standard Space Auto-Fix, with 1-Backspace instant undo.
-        if (vk == Win32Interop.VK_SPACE && !ctrl && !alt && !shift &&
+        // Prototype 2 (Two-Tier Space Auto-Fix) or standard Space Auto-Fix, with instant undo.
+        if (vk == Win32Interop.VK_SPACE && !ctrl && !alt && !shift && heldExtF == 0 &&
             (_protoTwoTierAutoFix || _autoFixOnSpace) && _spaceAutoFixPending)
         {
             SwallowKey(vk);
             _spaceAutoFixPending = false;
             _dispatcher.BeginInvoke(PerformSpaceAutoFix);
-            return (IntPtr)1;
-        }
-
-        // Instant 1-Backspace undo right after an automatic Space fix.
-        if (vk == Win32Interop.VK_BACK && !ctrl && !alt && !shift && _undoAutoFixPending)
-        {
-            SwallowKey(vk);
-            _undoAutoFixPending = false;
-            _dispatcher.BeginInvoke(PerformAutoFixUndo);
             return (IntPtr)1;
         }
 
@@ -1803,6 +1714,573 @@ public sealed class TypingCoordinator : IDisposable
         uint scan = info.scanCode;
         _dispatcher.BeginInvoke(() => ProcessObservedKey(vk, scan, ctrl, alt, translated, isDeadKey));
         return Win32Interop.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+    }
+
+    private void ClearFlagsForSnooze()
+    {
+        _emojiMode = false;
+        _emojiInsertedWhilePickModHeld = false;
+        _overlayVisible = false;
+        _lookbackActive = false;
+        _draftReviewVisible = false;
+        _spaceAutoFixPending = false;
+        _undoAutoFixPending = false;
+        _autoSpacePending = false;
+    }
+
+    private static bool IsReleasedKeyQuickPickModifier(uint releasedVk, CompiledModifier mod)
+    {
+        if (!mod.Valid) return false;
+        if (mod.ExtFVk != 0 && releasedVk == mod.ExtFVk) return true;
+        if (mod.Alt && releasedVk is Win32Interop.VK_MENU or Win32Interop.VK_LMENU or Win32Interop.VK_RMENU) return true;
+        if (mod.Ctrl && releasedVk is Win32Interop.VK_CONTROL or Win32Interop.VK_LCONTROL or Win32Interop.VK_RCONTROL) return true;
+        if (mod.Shift && releasedVk is Win32Interop.VK_SHIFT or Win32Interop.VK_LSHIFT or Win32Interop.VK_RSHIFT) return true;
+        return false;
+    }
+
+    private bool TryDispatchConfiguredChord(
+        CompiledShortcuts sc,
+        uint vk,
+        bool ctrl,
+        bool alt,
+        bool shift,
+        bool win,
+        uint heldExtF,
+        bool isDualRoleKeyUp)
+    {
+        void SwallowIfDown()
+        {
+            if (!isDualRoleKeyUp) SwallowKey(vk);
+        }
+
+        // 1. Always-active global shortcuts (even when paused, excluded, or snoozed).
+        if (sc.ToggleGlobalPause.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                TogglePaused();
+            });
+            return true;
+        }
+
+        if (sc.CycleDisplayMode.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                CycleModeRequested?.Invoke();
+            });
+            return true;
+        }
+
+        if (sc.OpenSettings.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                OpenSettingsRequested?.Invoke();
+            });
+            return true;
+        }
+
+        if (_paused || _isPassword || _isExcludedApp || win)
+            return false;
+
+        // 2. Summon / Wake & Reset Context (evaluated before _isSnoozedApp so Summon wakes snoozed apps).
+        if (sc.SummonOverlay.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            _dispatcher.BeginInvoke(() => SummonOverlayNow(releaseAltFirst: usedAlt));
+            return true;
+        }
+
+        if (sc.ResetContext.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            _dispatcher.BeginInvoke(() => ResetContextNow(showToast: true, releaseAltFirst: usedAlt));
+            return true;
+        }
+
+        // 3. Optional direct Snooze App shortcut.
+        if (!_isSnoozedApp && sc.SnoozeApp.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            ClearFlagsForSnooze();
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                SnoozeCurrentTargetApp();
+            });
+            return true;
+        }
+
+        // 4. Contextual Dismiss Popup / Ignore Word (only swallows when a popup/undo is active).
+        if (sc.DismissPopup.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            bool usedAlt = alt;
+            bool usedCtrl = ctrl;
+            if (_undoAutoFixPending)
+            {
+                SwallowIfDown();
+                _undoAutoFixPending = false;
+                _emojiMode = false;
+                _emojiInsertedWhilePickModHeld = false;
+                _overlayVisible = false;
+                _lookbackActive = false;
+                _spaceAutoFixPending = false;
+                _autoSpacePending = false;
+                _dispatcher.BeginInvoke(() =>
+                {
+                    PerformAutoFixUndo(reopenLookback: false, releaseAltFirst: usedAlt, releaseCtrlFirst: usedCtrl);
+                    ClearActiveLookback();
+                    DismissRequested?.Invoke();
+                });
+                return true;
+            }
+
+            if (_draftReviewVisible)
+            {
+                SwallowIfDown();
+                _draftReviewVisible = false;
+                _spaceAutoFixPending = false;
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                    CloseDraftReview(markReviewed: true, suppressIssuesForSession: true);
+                });
+                return true;
+            }
+
+            if (_overlayVisible || _lookbackActive)
+            {
+                SwallowIfDown();
+                _emojiMode = false;
+                _emojiInsertedWhilePickModHeld = false;
+                _overlayVisible = false;
+                _lookbackActive = false;
+                _spaceAutoFixPending = false;
+                _autoSpacePending = false;
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                    DismissPopupsAndIgnoreCurrentWord();
+                });
+                return true;
+            }
+        }
+
+        if (_isSnoozedApp)
+            return false;
+
+        // 5. Global Draft Scan & Quick Emojis.
+        if (sc.ScanDraft.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                TriggerManualDraftScan();
+            });
+            return true;
+        }
+
+        if (sc.QuickEmojis.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            bool usedAlt = alt;
+            _dispatcher.BeginInvoke(() => ToggleEmojiMode(releaseAltFirst: usedAlt));
+            return true;
+        }
+
+        // 6. Active Draft Review / Send Guard controls.
+        if (_draftReviewVisible)
+        {
+            if (sc.DraftFixAll.Matches(vk, ctrl, alt, shift, win, heldExtF))
+            {
+                SwallowIfDown();
+                bool usedAlt = alt;
+                bool usedCtrl = ctrl;
+                _dispatcher.BeginInvoke(() => AcceptAllDraftFixes(releaseAltFirst: usedAlt, releaseCtrlFirst: usedCtrl));
+                return true;
+            }
+
+            if (sc.DraftSendAnyway.Matches(vk, ctrl, alt, shift, win, heldExtF))
+            {
+                SwallowIfDown();
+                bool usedAlt = alt;
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (usedAlt) Win32Interop.MaskAltMenuActivation(releaseAlt: true);
+                    SendDraftAnywayFromGuard();
+                });
+                return true;
+            }
+
+            if (!isDualRoleKeyUp && sc.QuickPickModifier.Matches(ctrl, alt, shift, win, heldExtF) && vk is >= 0x31 and <= 0x38)
+            {
+                int idx = (int)(vk - 0x31);
+                if (idx < _draftIssueCount)
+                {
+                    SwallowIfDown();
+                    bool usedAlt = alt;
+                    bool usedCtrl = ctrl;
+                    _dispatcher.BeginInvoke(() => AcceptSingleDraftFix(idx, 0, releaseAltFirst: usedAlt, releaseCtrlFirst: usedCtrl));
+                    return true;
+                }
+            }
+
+            if (sc.LearnWord.Matches(vk, ctrl, alt, shift, win, heldExtF))
+            {
+                SwallowIfDown();
+                bool usedAlt = alt;
+                _dispatcher.BeginInvoke(() => KeepDraftIssueWord(0, releaseAltFirst: usedAlt));
+                return true;
+            }
+        }
+
+        // 7. Active Lookback controls.
+        if (_lookbackActive)
+        {
+            if (_lookbackHasFix && sc.LookbackFix.Matches(vk, ctrl, alt, shift, win, heldExtF))
+            {
+                SwallowIfDown();
+                bool usedAlt = alt;
+                bool usedCtrl = ctrl;
+                _dispatcher.BeginInvoke(() => ApplyLookbackFix(0, releaseAltFirst: usedAlt, releaseCtrlFirst: usedCtrl));
+                return true;
+            }
+
+            if (sc.LearnWord.Matches(vk, ctrl, alt, shift, win, heldExtF))
+            {
+                SwallowIfDown();
+                bool usedAlt = alt;
+                _dispatcher.BeginInvoke(() => LearnActiveLookbackWord(releaseAltFirst: usedAlt));
+                return true;
+            }
+        }
+
+        // 8. Chat Enter-to-Send Guard trigger.
+        if (!isDualRoleKeyUp && vk == Win32Interop.VK_RETURN && !ctrl && !alt && !shift && heldExtF == 0 &&
+            _protoChatSendGuard && _isCurrentTargetChatOrPlayground && _draftHasUnreviewedTypos)
+        {
+            SwallowIfDown();
+            _dispatcher.BeginInvoke(OpenSendGuardReview);
+            return true;
+        }
+
+        // 9. Active Suggestion / Emoji Popup controls.
+        if (_overlayVisible)
+        {
+            if (_hasActionableTop && sc.AcceptSuggestion.Matches(vk, ctrl, alt, shift, win, heldExtF))
+            {
+                SwallowIfDown();
+                bool usedAlt = alt;
+                bool usedCtrl = ctrl;
+                _dispatcher.BeginInvoke(() => AcceptSuggestion(_selectedIndex, releaseAltFirst: usedAlt, releaseCtrlFirst: usedCtrl));
+                return true;
+            }
+
+            if (!isDualRoleKeyUp && sc.QuickPickModifier.Matches(ctrl, alt, shift, win, heldExtF) && vk is >= 0x31 and <= 0x39)
+            {
+                int idx = (int)(vk - 0x31);
+                if (idx < _currentSuggestionCount)
+                {
+                    SwallowIfDown();
+                    bool usedAlt = alt;
+                    bool usedCtrl = ctrl;
+                    _dispatcher.BeginInvoke(() => AcceptSuggestion(idx, releaseAltFirst: usedAlt, releaseCtrlFirst: usedCtrl, invokedViaQuickPick: true));
+                    return true;
+                }
+            }
+
+            if (_supportVerticalNav && _currentSuggestionCount > 1)
+            {
+                int delta = 0;
+                if (sc.PopupNextItem.Matches(vk, ctrl, alt, shift, win, heldExtF)) delta = 1;
+                else if (sc.PopupPrevItem.Matches(vk, ctrl, alt, shift, win, heldExtF)) delta = -1;
+
+                if (delta != 0)
+                {
+                    if (_invertVerticalNav) delta = -delta;
+                    SwallowIfDown();
+                    bool usedAlt = alt;
+                    _dispatcher.BeginInvoke(() =>
+                    {
+                        if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                        int count = Math.Max(1, _currentSnapshot.Items.Count);
+                        int next = (_selectedIndex + delta + count) % count;
+                        SelectIndex(next);
+                    });
+                    return true;
+                }
+            }
+        }
+
+        // 10. Instant undo right after Space auto-fix.
+        if (_undoAutoFixPending && sc.UndoAutoFix.Matches(vk, ctrl, alt, shift, win, heldExtF))
+        {
+            SwallowIfDown();
+            _undoAutoFixPending = false;
+            bool usedAlt = alt;
+            bool usedCtrl = ctrl;
+            _dispatcher.BeginInvoke(() => PerformAutoFixUndo(reopenLookback: true, releaseAltFirst: usedAlt, releaseCtrlFirst: usedCtrl));
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool HandleShortcutCaptureEvent(
+        ShortcutCaptureSession cap,
+        uint vk,
+        bool isKeyDown,
+        bool isKeyUp,
+        uint flags)
+    {
+        bool lCtrl = Win32Interop.IsKeyDown(Win32Interop.VK_LCONTROL);
+        bool rCtrl = Win32Interop.IsKeyDown(Win32Interop.VK_RCONTROL);
+        bool ctrl = lCtrl || rCtrl || Win32Interop.IsKeyDown(Win32Interop.VK_CONTROL);
+        bool shift = Win32Interop.IsKeyDown(Win32Interop.VK_SHIFT) ||
+                     Win32Interop.IsKeyDown(Win32Interop.VK_LSHIFT) ||
+                     Win32Interop.IsKeyDown(Win32Interop.VK_RSHIFT);
+        bool lAlt = Win32Interop.IsKeyDown(Win32Interop.VK_LMENU);
+        bool rAlt = Win32Interop.IsKeyDown(Win32Interop.VK_RMENU);
+        bool alt = lAlt || rAlt || (flags & Win32Interop.LLKHF_ALTDOWN) != 0 || Win32Interop.IsKeyDown(Win32Interop.VK_MENU);
+        bool win = Win32Interop.IsKeyDown(Win32Interop.VK_LWIN) || Win32Interop.IsKeyDown(Win32Interop.VK_RWIN);
+        bool isAltGr = rAlt && lCtrl && !lAlt && !rCtrl;
+        bool isExtF = CompiledChord.IsExtendedFKey(vk);
+
+        if (isKeyUp)
+        {
+            if (cap.Mode == ShortcutCaptureMode.Chord)
+            {
+                if (cap.PendingExtFVk == vk)
+                {
+                    // User tapped and released an F13..F24 key on its own -> bind bare F13..F24.
+                    string spec = CompiledChord.FormatKeyName(vk, compact: false);
+                    Interlocked.CompareExchange(ref _captureSession, null, cap);
+                    lock (_swallowLock) { _swallowedVks.Remove(vk); }
+                    _dispatcher.BeginInvoke(() => cap.OnCaptured(spec));
+                    return true;
+                }
+
+                lock (_swallowLock)
+                {
+                    if (_swallowedVks.Remove(vk))
+                        return true;
+                }
+
+                if (IsModifierVk(vk))
+                {
+                    string preview = BuildCaptureModifierPreview(
+                        ctrl && vk is not (Win32Interop.VK_CONTROL or Win32Interop.VK_LCONTROL or Win32Interop.VK_RCONTROL),
+                        alt && vk is not (Win32Interop.VK_MENU or Win32Interop.VK_LMENU or Win32Interop.VK_RMENU),
+                        shift && vk is not (Win32Interop.VK_SHIFT or Win32Interop.VK_LSHIFT or Win32Interop.VK_RSHIFT),
+                        cap.PendingExtFVk);
+                    _dispatcher.BeginInvoke(() => cap.OnPreview(preview));
+                }
+                return false;
+            }
+
+            // ModifierOnly mode: commit peak modifiers as soon as one is released.
+            if (cap.ModCtrl || cap.ModAlt || cap.ModShift || cap.ModExtFVk != 0)
+            {
+                bool isTrackedMod =
+                    (cap.ModExtFVk != 0 && vk == cap.ModExtFVk) ||
+                    (cap.ModCtrl && vk is Win32Interop.VK_CONTROL or Win32Interop.VK_LCONTROL or Win32Interop.VK_RCONTROL) ||
+                    (cap.ModAlt && vk is Win32Interop.VK_MENU or Win32Interop.VK_LMENU or Win32Interop.VK_RMENU) ||
+                    (cap.ModShift && vk is Win32Interop.VK_SHIFT or Win32Interop.VK_LSHIFT or Win32Interop.VK_RSHIFT);
+
+                if (isTrackedMod)
+                {
+                    var mod = new CompiledModifier(cap.ModCtrl, cap.ModAlt, cap.ModShift, cap.ModExtFVk, Valid: true);
+                    string spec = mod.FormatDisplay();
+                    bool usedAlt = cap.ModAlt;
+                    Interlocked.CompareExchange(ref _captureSession, null, cap);
+                    _dispatcher.BeginInvoke(() =>
+                    {
+                        if (usedAlt) Win32Interop.MaskAltMenuActivation();
+                        cap.OnCaptured(spec);
+                    });
+
+                    lock (_swallowLock)
+                    {
+                        if (_swallowedVks.Remove(vk))
+                            return true;
+                    }
+                    return isExtF;
+                }
+            }
+
+            lock (_swallowLock)
+            {
+                if (_swallowedVks.Remove(vk))
+                    return true;
+            }
+            return false;
+        }
+
+        // KeyDown during capture
+        if (vk == Win32Interop.VK_ESCAPE && !ctrl && !alt && !shift && cap.PendingExtFVk == 0)
+        {
+            SwallowKey(vk);
+            Interlocked.CompareExchange(ref _captureSession, null, cap);
+            _dispatcher.BeginInvoke(cap.OnCancelled);
+            return true;
+        }
+
+        if (vk is Win32Interop.VK_LWIN or Win32Interop.VK_RWIN || win)
+        {
+            if (!IsModifierVk(vk)) SwallowKey(vk);
+            _dispatcher.BeginInvoke(() => cap.OnPreview("Win key is reserved by Windows"));
+            return !IsModifierVk(vk);
+        }
+
+        if (isAltGr && !IsModifierVk(vk))
+        {
+            SwallowKey(vk);
+            _dispatcher.BeginInvoke(() => cap.OnPreview("AltGr is reserved for Czech characters"));
+            return true;
+        }
+
+        if (cap.Mode == ShortcutCaptureMode.ModifierOnly)
+        {
+            if (isExtF)
+            {
+                cap.ModExtFVk = vk;
+                SwallowKey(vk);
+                var previewMod = new CompiledModifier(cap.ModCtrl, cap.ModAlt, cap.ModShift, cap.ModExtFVk, Valid: true);
+                string txt = $"{previewMod.FormatDisplay()} + 1..9 (release to save)";
+                _dispatcher.BeginInvoke(() => cap.OnPreview(txt));
+                return true;
+            }
+
+            if (vk is Win32Interop.VK_CONTROL or Win32Interop.VK_LCONTROL or Win32Interop.VK_RCONTROL)
+            {
+                cap.ModCtrl = true;
+                var previewMod = new CompiledModifier(cap.ModCtrl, cap.ModAlt, cap.ModShift, cap.ModExtFVk, Valid: true);
+                string txt = $"{previewMod.FormatDisplay()} + 1..9 (release to save)";
+                _dispatcher.BeginInvoke(() => cap.OnPreview(txt));
+                return false;
+            }
+            if (vk is Win32Interop.VK_MENU or Win32Interop.VK_LMENU or Win32Interop.VK_RMENU)
+            {
+                cap.ModAlt = true;
+                var previewMod = new CompiledModifier(cap.ModCtrl, cap.ModAlt, cap.ModShift, cap.ModExtFVk, Valid: true);
+                string txt = $"{previewMod.FormatDisplay()} + 1..9 (release to save)";
+                _dispatcher.BeginInvoke(() => cap.OnPreview(txt));
+                return false;
+            }
+            if (vk is Win32Interop.VK_SHIFT or Win32Interop.VK_LSHIFT or Win32Interop.VK_RSHIFT)
+            {
+                cap.ModShift = true;
+                var previewMod = new CompiledModifier(cap.ModCtrl, cap.ModAlt, cap.ModShift, cap.ModExtFVk, Valid: true);
+                string txt = $"{previewMod.FormatDisplay()} + 1..9 (release to save)";
+                _dispatcher.BeginInvoke(() => cap.OnPreview(txt));
+                return false;
+            }
+
+            SwallowKey(vk);
+            _dispatcher.BeginInvoke(() => cap.OnPreview("Press Alt, Ctrl, Shift, or F13-F24"));
+            return true;
+        }
+
+        // Chord capture mode
+        if (IsModifierVk(vk))
+        {
+            bool nextCtrl = ctrl || vk is Win32Interop.VK_CONTROL or Win32Interop.VK_LCONTROL or Win32Interop.VK_RCONTROL;
+            bool nextAlt = alt || vk is Win32Interop.VK_MENU or Win32Interop.VK_LMENU or Win32Interop.VK_RMENU;
+            bool nextShift = shift || vk is Win32Interop.VK_SHIFT or Win32Interop.VK_LSHIFT or Win32Interop.VK_RSHIFT;
+            string preview = BuildCaptureModifierPreview(nextCtrl, nextAlt, nextShift, cap.PendingExtFVk);
+            _dispatcher.BeginInvoke(() => cap.OnPreview(preview));
+            return false;
+        }
+
+        if (isExtF)
+        {
+            if (cap.PendingExtFVk == vk)
+            {
+                // Auto-repeat while holding F13..F24 as a modifier.
+                return true;
+            }
+
+            if (!ctrl && !alt && !shift && cap.PendingExtFVk == 0)
+            {
+                // Hold-aware: wait to see if user presses a trigger key (F13+Q) or releases alone (F13).
+                cap.PendingExtFVk = vk;
+                SwallowKey(vk);
+                string name = CompiledChord.FormatKeyName(vk, compact: false);
+                _dispatcher.BeginInvoke(() => cap.OnPreview($"{name} + ... (release for {name})"));
+                return true;
+            }
+
+            // Standard modifier + F13..F24 (e.g. Ctrl+F13) or F13+F14 -> commit immediately.
+            SwallowKey(vk);
+            var extChord = new CompiledChord(vk, ctrl, alt, shift, cap.PendingExtFVk, Valid: true);
+            string extSpec = extChord.FormatDisplay();
+            bool usedAltExt = alt;
+            Interlocked.CompareExchange(ref _captureSession, null, cap);
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (usedAltExt) Win32Interop.MaskAltMenuActivation();
+                cap.OnCaptured(extSpec);
+            });
+            return true;
+        }
+
+        SwallowKey(vk);
+        if (!CompiledChord.IsSupportedTriggerVk(vk))
+        {
+            _dispatcher.BeginInvoke(() => cap.OnPreview("Unsupported key; try another"));
+            return true;
+        }
+
+        var finalChord = new CompiledChord(vk, ctrl, alt, shift, cap.PendingExtFVk, Valid: true);
+        string finalSpec = finalChord.FormatDisplay();
+        bool usedAltFinal = alt;
+        Interlocked.CompareExchange(ref _captureSession, null, cap);
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (usedAltFinal) Win32Interop.MaskAltMenuActivation();
+            cap.OnCaptured(finalSpec);
+        });
+        return true;
+    }
+
+    private static string BuildCaptureModifierPreview(bool ctrl, bool alt, bool shift, uint extFVk)
+    {
+        var parts = new List<string>(4);
+        if (extFVk != 0) parts.Add(CompiledChord.FormatKeyName(extFVk, compact: false));
+        if (ctrl) parts.Add("Ctrl");
+        if (alt) parts.Add("Alt");
+        if (shift) parts.Add("Shift");
+        return parts.Count > 0 ? $"{string.Join(" + ", parts)} + ..." : "Press keys...";
+    }
+
+    private void PruneStaleHeldExtFKeys()
+    {
+        uint mask = _heldExtFMask;
+        if (mask == 0) return;
+        for (int i = 0; i < 12; i++)
+        {
+            uint bit = 1u << i;
+            if ((mask & bit) != 0 && !Win32Interop.IsKeyDown(Win32Interop.VK_F13 + i))
+            {
+                _heldExtFMask &= ~bit;
+                _extFUsedInChordMask &= ~bit;
+            }
+        }
     }
 
     private static bool IsModifierVk(uint vk) => vk is
@@ -1881,6 +2359,7 @@ public sealed class TypingCoordinator : IDisposable
         if (fg != _lastForegroundHwnd)
         {
             _lastForegroundHwnd = fg;
+            PruneStaleHeldExtFKeys();
             string fgProc = Win32Interop.GetForegroundProcessName(fg);
             RefreshForegroundExclusion(fgProc, fg);
             _suppressNextExternalContextSync = false;
@@ -2147,10 +2626,11 @@ public sealed class TypingCoordinator : IDisposable
         if (_protoAudioTick)
             SoftTickPlayer.PlayAutoFixPip();
 
+        string undoHint = _shortcutConfig.Compact(_shortcutConfig.UndoAutoFix);
         FeedbackToastRequested?.Invoke(new FeedbackToastEvent(
             "AUTO-FIXED",
             $"{original} -> {replacement}",
-            "Backspace to undo",
+            !string.IsNullOrEmpty(undoHint) ? $"{undoHint} to undo" : "auto-fixed",
             IsPositive: true));
 
         ValidateActiveLookback();
@@ -2158,7 +2638,7 @@ public sealed class TypingCoordinator : IDisposable
         _caretTracker.RequestProbe(includeContextSync: false);
     }
 
-    private void PerformAutoFixUndo(bool reopenLookback = true)
+    private void PerformAutoFixUndo(bool reopenLookback = true, bool releaseAltFirst = false, bool releaseCtrlFirst = false)
     {
         var rec = _session.LastAutoFix;
         _session.ClearAutoFix();
@@ -2171,13 +2651,16 @@ public sealed class TypingCoordinator : IDisposable
         _session.ApplyReplacementToBuffer(deleteStrLen, restore);
         _suppressedAutoFixWords.Add(rec.OriginalWord);
 
-        Win32Interop.SendTextReplacement(backspaces, restore, releaseAltFirst: false);
+        Win32Interop.SendTextReplacement(backspaces, restore, releaseAltFirst: releaseAltFirst, releaseCtrlFirst: releaseCtrlFirst);
         AutoFixReverted?.Invoke(rec.OriginalWord);
 
+        string learnHint = _shortcutConfig.Compact(_shortcutConfig.LearnWord);
         FeedbackToastRequested?.Invoke(new FeedbackToastEvent(
             "REVERTED",
             rec.OriginalWord,
-            reopenLookback && _protoLookbackWhisper ? "Alt+L to save word" : "kept original",
+            reopenLookback && _protoLookbackWhisper
+                ? (!string.IsNullOrEmpty(learnHint) ? $"{learnHint} to save word" : "click Save to keep")
+                : "kept original",
             IsPositive: false));
 
         if (reopenLookback && _protoLookbackWhisper)
@@ -2369,7 +2852,7 @@ public sealed class TypingCoordinator : IDisposable
     private void ClearVolatileFlags()
     {
         _emojiMode = false;
-        _emojiInsertedWhileAltHeld = false;
+        _emojiInsertedWhilePickModHeld = false;
         _currentSuggestionCount = 0;
         _hasActionableTop = false;
         _spaceAutoFixPending = false;

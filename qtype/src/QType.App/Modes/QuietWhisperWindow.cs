@@ -84,7 +84,20 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
             if (_showingFeedbackToast && active) return;
             VisibilityChanged?.Invoke(active);
         };
+        _coordinator.ShortcutsChanged += () =>
+        {
+            if (!_showingFeedbackToast && IsOverlayActive) RenderWhisper(_lastSnapshot);
+        };
         ApplyPalette(palette);
+    }
+
+    private string BuildSnoozeTooltip()
+    {
+        var sc = _coordinator.Shortcuts;
+        string wake = sc.Display(sc.SummonOverlay);
+        return string.IsNullOrEmpty(wake)
+            ? $"Snooze in this app ({sc.FormatSnoozeHint()})"
+            : $"Snooze in this app ({sc.FormatSnoozeHint()} · {wake} to wake)";
     }
 
     public void SetWhisperCompletions(bool enabled) => _whisperCompletions = enabled;
@@ -140,11 +153,12 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
             return;
         }
 
+        string undoHint = _coordinator.Shortcuts.Compact(_coordinator.Shortcuts.UndoAutoFix);
         ShowFeedbackPill(
             accent: _palette.OkColor,
             label: "AUTO-FIXED",
             mainText: word,
-            hint: "Backspace to undo");
+            hint: string.IsNullOrEmpty(undoHint) ? "auto-fixed" : $"{undoHint} to undo");
     }
 
     public void OnAutoFixReverted(string originalWord)
@@ -293,25 +307,31 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
             mainRow.Children.Add(target);
         }
 
-        var tabBadge = new Border
+        var sc = _coordinator.Shortcuts;
+        string acceptBadge = sc.Compact(sc.AcceptSuggestion);
+        if (string.IsNullOrEmpty(acceptBadge)) acceptBadge = sc.FormatQuickPickBadge(1);
+        if (!string.IsNullOrEmpty(acceptBadge))
         {
-            CornerRadius = new CornerRadius(5),
-            Background = _palette.KeyBadgeBgBrush,
-            BorderBrush = _palette.KeyBadgeBorderBrush,
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(6, 1, 6, 1),
-            Margin = new Thickness(10, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        tabBadge.Child = new TextBlock
-        {
-            Text = "Tab",
-            FontSize = 10,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(accent),
-            FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
-        };
-        mainRow.Children.Add(tabBadge);
+            var tabBadge = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = _palette.KeyBadgeBgBrush,
+                BorderBrush = _palette.KeyBadgeBorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(10, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            tabBadge.Child = new TextBlock
+            {
+                Text = acceptBadge,
+                FontSize = 10,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(accent),
+                FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+            };
+            mainRow.Children.Add(tabBadge);
+        }
 
         mainRow.PreviewMouseLeftButtonDown += (_, e) =>
         {
@@ -322,7 +342,7 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
         var topLineGrid = new Grid();
         topLineGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         topLineGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var snoozeBtn = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _);
+        var snoozeBtn = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _, BuildSnoozeTooltip);
         snoozeBtn.Margin = new Thickness(7, 0, -4, 0);
         Grid.SetColumn(mainRow, 0);
         Grid.SetColumn(snoozeBtn, 1);
@@ -354,14 +374,18 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
                     Cursor = WpfCursors.Hand,
                 };
                 var altStack = new StackPanel { Orientation = WpfOrientation.Horizontal };
-                altStack.Children.Add(new TextBlock
+                string altPickBadge = sc.FormatQuickPickBadge(i + 1);
+                if (!string.IsNullOrEmpty(altPickBadge))
                 {
-                    Text = $"Alt+{i + 1} ",
-                    FontSize = 10,
-                    Foreground = _palette.TextMutedBrush,
-                    FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
+                    altStack.Children.Add(new TextBlock
+                    {
+                        Text = altPickBadge + " ",
+                        FontSize = 10,
+                        Foreground = _palette.TextMutedBrush,
+                        FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                }
                 altStack.Children.Add(new TextBlock
                 {
                     Text = alt.Word,
@@ -443,27 +467,36 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
                 Orientation = WpfOrientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            var keyBadge = new Border
+            var sc = _coordinator.Shortcuts;
+            string acceptEmoji = sc.Compact(sc.AcceptSuggestion);
+            string pickEmoji = sc.FormatQuickPickBadge(i + 1);
+            string emojiBadgeText = i == 0
+                ? (string.IsNullOrEmpty(acceptEmoji) ? pickEmoji : acceptEmoji)
+                : pickEmoji;
+            if (!string.IsNullOrEmpty(emojiBadgeText))
             {
-                CornerRadius = new CornerRadius(4),
-                Background = isTop
-                    ? new SolidColorBrush(MediaColor.FromArgb(0x24, accent.R, accent.G, accent.B))
-                    : _palette.KeyBadgeBgBrush,
-                Padding = new Thickness(3.5, 1, 3.5, 1),
-                Margin = new Thickness(0, 0, 4, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            keyBadge.Child = new TextBlock
-            {
-                Text = i == 0 ? "Tab" : $"Alt+{i + 1}",
-                FontSize = 9,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = isTop ? new SolidColorBrush(accent) : _palette.TextMutedBrush,
-                FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
-            };
+                var keyBadge = new Border
+                {
+                    CornerRadius = new CornerRadius(4),
+                    Background = isTop
+                        ? new SolidColorBrush(MediaColor.FromArgb(0x24, accent.R, accent.G, accent.B))
+                        : _palette.KeyBadgeBgBrush,
+                    Padding = new Thickness(3.5, 1, 3.5, 1),
+                    Margin = new Thickness(0, 0, 4, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                keyBadge.Child = new TextBlock
+                {
+                    Text = emojiBadgeText,
+                    FontSize = 9,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = isTop ? new SolidColorBrush(accent) : _palette.TextMutedBrush,
+                    FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+                };
+                chipRow.Children.Add(keyBadge);
+            }
             var glyph = TwemojiRenderer.CreateVisual(item.Word, sizeDip: 19, _palette.TextStrongBrush);
 
-            chipRow.Children.Add(keyBadge);
             chipRow.Children.Add(glyph);
             chip.Child = chipRow;
 
@@ -482,7 +515,7 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
             row.Children.Add(chip);
         }
 
-        var emojiSnooze = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _);
+        var emojiSnooze = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _, BuildSnoozeTooltip);
         emojiSnooze.Margin = new Thickness(5, 0, -4, 0);
         row.Children.Add(emojiSnooze);
         _bodyStack.Children.Add(row);

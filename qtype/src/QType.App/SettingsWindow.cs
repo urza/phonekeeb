@@ -42,13 +42,17 @@ internal sealed class SettingsWindow : Window
     private readonly Border _statusPill;
     private readonly Border _statusDot;
     private readonly TextBlock _statusText;
+    private readonly Border _shortcutsBtn;
+    private readonly TextBlock _shortcutsBtnText;
     private readonly Border _pauseBtn;
     private readonly TextBlock _pauseBtnText;
 
     // Mode cards
     private readonly Dictionary<OverlayMode, (Border Card, TextBlock Title, TextBlock Desc, Border Dot)> _modeCards = [];
+    private readonly TextBlock _modeSubtitle;
 
     // Test playground box
+    private readonly TextBlock _pgLabel;
     private readonly Border _playgroundWrap;
     private readonly WpfTextBox _playgroundBox;
     private readonly TextBlock _playgroundHint;
@@ -103,6 +107,8 @@ internal sealed class SettingsWindow : Window
     private readonly TextBlock _resetDockText;
 
     // Quick emojis controls
+    private readonly TextBlock _emojiHeaderTitle;
+    private readonly TextBlock _emojiHeaderSubtitle;
     private readonly Border _emojiInputWrap;
     private readonly WpfTextBox _emojiInputBox;
     private readonly Border _saveEmojisBtn;
@@ -112,6 +118,7 @@ internal sealed class SettingsWindow : Window
     private readonly WrapPanel _emojiPreviewPanel;
 
     // Excluded & snoozed apps controls
+    private readonly TextBlock _snoozeSubtitle;
     private readonly Border _lastAppBar;
     private readonly TextBlock _lastAppLabel;
     private readonly Border _snoozeLastAppBtn;
@@ -149,6 +156,7 @@ internal sealed class SettingsWindow : Window
     public event Action? QuickEmojisChanged;
     public event Action? OpenDataFolderRequested;
     public event Action? ReloadPersonalRequested;
+    public event Action? OpenShortcutsRequested;
     public event Action? QuitAppRequested;
 
     public SettingsWindow(AppSettings settings, TypingCoordinator coordinator, ThemePalette palette)
@@ -271,9 +279,12 @@ internal sealed class SettingsWindow : Window
         statusRow.Children.Add(_statusText);
         _statusPill.Child = statusRow;
 
+        _shortcutsBtn = MakeActionPill("Shortcuts...", out _shortcutsBtnText, () => OpenShortcutsRequested?.Invoke());
+        _shortcutsBtn.Margin = new Thickness(0, 0, 6, 0);
         _pauseBtn = MakeActionPill("Pause", out _pauseBtnText, () => _coordinator.TogglePaused());
 
         headerRight.Children.Add(_statusPill);
+        headerRight.Children.Add(_shortcutsBtn);
         headerRight.Children.Add(_pauseBtn);
         Grid.SetColumn(brandRow, 0);
         Grid.SetColumn(headerRight, 1);
@@ -295,7 +306,7 @@ internal sealed class SettingsWindow : Window
         // -- Section A: Display Style + Test Playground --
         var modeSection = MakeSectionCard(new Thickness(0, 0, 0, 10), new Thickness(16, 14, 16, 14));
         var modeStack = new StackPanel();
-        modeStack.Children.Add(MakeSectionHeader("Display Style & Live Test Box", "Switch styles anytime here, from the tray icon, or with Ctrl+Shift+M"));
+        modeStack.Children.Add(MakeSectionHeader("Display Style & Live Test Box", "Switch styles anytime here, from the tray icon, or with Ctrl+Shift+M", out _, out _modeSubtitle));
 
         var modeGrid = new System.Windows.Controls.Primitives.UniformGrid
         {
@@ -313,7 +324,7 @@ internal sealed class SettingsWindow : Window
         var pgHeaderGrid = new Grid { Margin = new Thickness(0, 2, 0, 5) };
         pgHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         pgHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var pgLabel = MakeMutedLabel("Test box: type \"insiporovat \", \"chatgpd \", or load the Signal sample & press Enter / Ctrl+Shift+K");
+        _pgLabel = MakeMutedLabel("Test box: type \"insiporovat \", \"chatgpd \", or load the Signal sample & press Enter / Ctrl+Shift+K");
 
         var pgBtns = new StackPanel { Orientation = WpfOrientation.Horizontal };
         _samplePlaygroundBtn = MakeActionPill("Load Signal sample", out _samplePlaygroundText, LoadSignalSampleIntoPlayground);
@@ -335,9 +346,9 @@ internal sealed class SettingsWindow : Window
         pgBtns.Children.Add(_scanPlaygroundBtn);
         pgBtns.Children.Add(_clearPlaygroundBtn);
 
-        Grid.SetColumn(pgLabel, 0);
+        Grid.SetColumn(_pgLabel, 0);
         Grid.SetColumn(pgBtns, 1);
-        pgHeaderGrid.Children.Add(pgLabel);
+        pgHeaderGrid.Children.Add(_pgLabel);
         pgHeaderGrid.Children.Add(pgBtns);
         modeStack.Children.Add(pgHeaderGrid);
 
@@ -610,7 +621,9 @@ internal sealed class SettingsWindow : Window
         var excludeStack = new StackPanel();
         excludeStack.Children.Add(MakeSectionHeader(
             "Snoozed & Paused Apps",
-            "Esc, Esc (or clicking × on any popup) snoozes qtype in that app for 30m; Alt+Space wakes it back up. Permanent Paused Apps stay off until removed."));
+            "Esc, Esc (or clicking × on any popup) snoozes qtype in that app for 30m; Alt+Space wakes it back up. Permanent Paused Apps stay off until removed.",
+            out _,
+            out _snoozeSubtitle));
 
         _lastAppBar = new Border
         {
@@ -692,12 +705,14 @@ internal sealed class SettingsWindow : Window
         excludeSection.Child = excludeStack;
         body.Children.Add(excludeSection);
 
-        // Quick emojis section (Alt+M)
+        // Quick emojis section
         var emojiSection = MakeSectionCard(new Thickness(18, 6, 18, 12), new Thickness(16, 13, 16, 14));
         var emojiStack = new StackPanel();
         emojiStack.Children.Add(MakeSectionHeader(
             "Quick Emojis (Alt+M)",
-            "Press Alt+M anywhere to show these emojis. Keep holding Alt and tap 1..8 repeatedly for multiples, or use Tab / click."));
+            "Press Alt+M anywhere to show these emojis. Keep holding Alt and tap 1..8 repeatedly for multiples, or use Tab / click.",
+            out _emojiHeaderTitle,
+            out _emojiHeaderSubtitle));
 
         var emojiRow = new Grid();
         emojiRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -877,6 +892,7 @@ internal sealed class SettingsWindow : Window
 
         foreach (var tr in _toggleRows) tr.ApplyPalette(palette);
 
+        StyleActionPill(_shortcutsBtn, _shortcutsBtnText);
         StyleActionPill(_pauseBtn, _pauseBtnText);
         StyleActionPill(_samplePlaygroundBtn, _samplePlaygroundText);
         StyleActionPill(_scanPlaygroundBtn, _scanPlaygroundText);
@@ -922,6 +938,7 @@ internal sealed class SettingsWindow : Window
         _whisperCompToggle.SetValue(_settings.WhisperCompletions, notify: false);
 
         RefreshLastAppBar();
+        RefreshShortcutHints();
         RebuildPersonalChips();
         RebuildSnoozedChips();
         RebuildExcludedChips();
@@ -931,11 +948,78 @@ internal sealed class SettingsWindow : Window
         RebuildEmojiPreview();
     }
 
+    private void RefreshShortcutHints()
+    {
+        _settings.EnsureInitialized();
+        var sc = _settings.Shortcuts!;
+
+        string cycleKey = sc.Display(sc.CycleDisplayMode);
+        _modeSubtitle.Text = string.IsNullOrEmpty(cycleKey)
+            ? "Switch styles anytime here or from the tray icon"
+            : $"Switch styles anytime here, from the tray icon, or with {cycleKey}";
+
+        string scanKey = sc.Display(sc.ScanDraft);
+        _pgLabel.Text = string.IsNullOrEmpty(scanKey)
+            ? "Test box: type \"insiporovat \", \"chatgpd \", or load the Signal sample & click Scan draft"
+            : $"Test box: type \"insiporovat \", \"chatgpd \", or load the Signal sample & press Enter / {scanKey}";
+
+        string lookbackKey = sc.Display(sc.LookbackFix, "click");
+        string learnKey = sc.Display(sc.LearnWord, "Save");
+        _playgroundHint.Text = $"Type English or Czech here (try \"můžeme insiporovat pro\" -> {lookbackKey}, or press Enter for Send Guard)...";
+
+        _protoLookbackToggle.SetLabel(
+            $"1 · Post-Space Lookback Whisper: catch 1 & 2-edit typos after Space; {lookbackKey} fixes retroactively, {learnKey} keeps word");
+
+        string undoKey = sc.Display(sc.UndoAutoFix);
+        _protoTwoTierToggle.SetLabel(string.IsNullOrEmpty(undoKey)
+            ? "2 · Two-Tier Space Auto-Fix: auto-replace clear 1-edit typos & personal rules on Space; hand 2-edit words to Lookback"
+            : $"2 · Two-Tier Space Auto-Fix: auto-replace clear 1-edit typos & personal rules on Space ({undoKey} undo); hand 2-edit words to Lookback");
+
+        _protoDraftToggle.SetLabel(string.IsNullOrEmpty(scanKey)
+            ? "3a · Whole-Draft Scanner: check every word in your current message from tray or Test box"
+            : $"3a · Whole-Draft Scanner: press {scanKey} anytime to check every word in your current message");
+
+        string fixAllKey = sc.Display(sc.DraftFixAll, "Fix all");
+        string sendKey = sc.Display(sc.DraftSendAnyway, "Send");
+        _protoSendGuardToggle.SetLabel(
+            $"3c · Chat Enter-to-Send Guard: catch unreviewed typos on Enter in Signal, Discord, Slack, Teams & Test box ({fixAllKey} fixes all, {sendKey} sends as-is)");
+
+        string snoozeTrigger = sc.FormatSnoozeHint();
+        string wakeKey = sc.Display(sc.SummonOverlay);
+        _snoozeSubtitle.Text = string.IsNullOrEmpty(wakeKey)
+            ? $"{snoozeTrigger} (or clicking × on any popup) snoozes qtype in that app for {sc.SnoozeDurationMinutes}m. Permanent Paused Apps stay off until removed."
+            : $"{snoozeTrigger} (or clicking × on any popup) snoozes qtype in that app for {sc.SnoozeDurationMinutes}m; {wakeKey} wakes it back up. Permanent Paused Apps stay off until removed.";
+
+        string emojiKey = sc.Display(sc.QuickEmojis);
+        string pickMod = sc.Display(sc.QuickPickModifier);
+        string acceptKey = sc.Display(sc.AcceptSuggestion);
+        _emojiHeaderTitle.Text = string.IsNullOrEmpty(emojiKey) ? "Quick Emojis" : $"Quick Emojis ({emojiKey})";
+        _emojiHeaderSubtitle.Text = !string.IsNullOrEmpty(emojiKey)
+            ? (!string.IsNullOrEmpty(pickMod)
+                ? $"Press {emojiKey} anywhere to show these emojis. Keep holding {pickMod} and tap 1..8 repeatedly for multiples, or use {(string.IsNullOrEmpty(acceptKey) ? "click" : $"{acceptKey} / click")}."
+                : $"Press {emojiKey} anywhere to show these emojis and accept with {(string.IsNullOrEmpty(acceptKey) ? "click" : $"{acceptKey} / click")}.")
+            : "Quick emoji shortcut is currently disabled (configure it in Shortcuts...).";
+
+        var footerParts = new List<string>(6);
+        if (!string.IsNullOrEmpty(acceptKey)) footerParts.Add($"{sc.Compact(sc.AcceptSuggestion)} accept");
+        if (!string.IsNullOrEmpty(wakeKey)) footerParts.Add($"{sc.Compact(sc.SummonOverlay)} summon/wake");
+        string resetKey = sc.Compact(sc.ResetContext);
+        if (!string.IsNullOrEmpty(resetKey)) footerParts.Add($"{resetKey} reset");
+        footerParts.Add($"{snoozeTrigger} or × snooze");
+        string emojiCompact = sc.Compact(sc.QuickEmojis);
+        if (!string.IsNullOrEmpty(emojiCompact)) footerParts.Add($"{emojiCompact} emojis");
+        string cycleCompact = sc.Compact(sc.CycleDisplayMode);
+        if (!string.IsNullOrEmpty(cycleCompact)) footerParts.Add($"{cycleCompact} style");
+        _shortcutsHint.Text = string.Join(" · ", footerParts);
+    }
+
     private void RebuildEmojiPreview()
     {
         _emojiPreviewPanel.Children.Clear();
         _settings.EnsureInitialized();
+        var sc = _settings.Shortcuts!;
         var list = _settings.QuickEmojis!;
+        string acceptBadge = sc.Compact(sc.AcceptSuggestion);
         for (int i = 0; i < list.Count; i++)
         {
             var chip = new Border
@@ -952,16 +1036,22 @@ internal sealed class SettingsWindow : Window
                 Orientation = WpfOrientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            row.Children.Add(new TextBlock
+            string keyLabel = i == 0
+                ? (string.IsNullOrEmpty(acceptBadge) ? sc.FormatQuickPickBadge(1) : acceptBadge)
+                : sc.FormatQuickPickBadge(i + 1);
+            if (!string.IsNullOrEmpty(keyLabel))
             {
-                Text = i == 0 ? "Tab" : $"Alt+{i + 1}",
-                FontSize = 9.5,
-                FontWeight = FontWeights.SemiBold,
-                FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
-                Foreground = _palette.TextMutedBrush,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 5, 0),
-            });
+                row.Children.Add(new TextBlock
+                {
+                    Text = keyLabel,
+                    FontSize = 9.5,
+                    FontWeight = FontWeights.SemiBold,
+                    FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+                    Foreground = _palette.TextMutedBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 5, 0),
+                });
+            }
             row.Children.Add(TwemojiRenderer.CreateVisual(list[i], sizeDip: 18, _palette.TextStrongBrush));
             chip.Child = row;
             _emojiPreviewPanel.Children.Add(chip);
@@ -1353,7 +1443,10 @@ internal sealed class SettingsWindow : Window
         return card;
     }
 
-    private StackPanel MakeSectionHeader(string title, string subtitle)
+    private StackPanel MakeSectionHeader(string title, string subtitle) =>
+        MakeSectionHeader(title, subtitle, out _, out _);
+
+    private StackPanel MakeSectionHeader(string title, string subtitle, out TextBlock titleBlock, out TextBlock subtitleBlock)
     {
         var sp = new StackPanel();
         var h = new TextBlock
@@ -1369,6 +1462,8 @@ internal sealed class SettingsWindow : Window
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 1, 0, 0),
         };
+        titleBlock = h;
+        subtitleBlock = sub;
         _sectionHeaders.Add(h);
         _mutedLabels.Add(sub);
         sp.Children.Add(h);
@@ -1600,6 +1695,8 @@ internal sealed class SettingsWindow : Window
 
             Root.MouseLeftButtonUp += (_, _) => SetValue(!_value, notify: true);
         }
+
+        public void SetLabel(string text) => _label.Text = text;
 
         public void SetValue(bool next, bool notify)
         {

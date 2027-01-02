@@ -99,6 +99,11 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
                 _currentState = null;
             }
         };
+        _coordinator.ShortcutsChanged += () =>
+        {
+            if (_currentToast is null && _currentState is not null && IsOverlayActive)
+                RenderLookback(_currentState);
+        };
 
         ApplyPalette(palette);
     }
@@ -107,6 +112,15 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
     {
         if (IsOverlayActive)
             PositionAboveCaretOrFallback();
+    }
+
+    private string BuildSnoozeTooltip()
+    {
+        var sc = _coordinator.Shortcuts;
+        string wake = sc.Display(sc.SummonOverlay);
+        return string.IsNullOrEmpty(wake)
+            ? $"Snooze in this app ({sc.FormatSnoozeHint()})"
+            : $"Snooze in this app ({sc.FormatSnoozeHint()} · {wake} to wake)";
     }
 
     public void ApplyPalette(ThemePalette palette)
@@ -194,6 +208,10 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
         };
         mainRow.Children.Add(tagPill);
 
+        var sc = _coordinator.Shortcuts;
+        string lookbackKeyDisplay = sc.Display(sc.LookbackFix);
+        string lookbackKeyCompact = sc.Compact(sc.LookbackFix);
+
         if (state.HasFix && state.TopFix is string topFix)
         {
             var fixClickArea = new StackPanel
@@ -201,7 +219,9 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
                 Orientation = WpfOrientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
                 Cursor = WpfCursors.Hand,
-                ToolTip = "Click or press Alt+Backspace to replace retroactively",
+                ToolTip = string.IsNullOrEmpty(lookbackKeyDisplay)
+                    ? "Click to replace retroactively"
+                    : $"Click or press {lookbackKeyDisplay} to replace retroactively",
             };
 
             var origTextBlock = new TextBlock
@@ -228,9 +248,12 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
                 VerticalAlignment = VerticalAlignment.Center,
             });
 
-            var keyBadge = BuildKeyChip("Alt+Bksp", new SolidColorBrush(accent), isPrimary: true);
-            keyBadge.Margin = new Thickness(8, 0, 0, 0);
-            fixClickArea.Children.Add(keyBadge);
+            if (!string.IsNullOrEmpty(lookbackKeyCompact))
+            {
+                var keyBadge = BuildKeyChip(lookbackKeyCompact, new SolidColorBrush(accent), isPrimary: true);
+                keyBadge.Margin = new Thickness(8, 0, 0, 0);
+                fixClickArea.Children.Add(keyBadge);
+            }
 
             fixClickArea.MouseEnter += (_, _) => origTextBlock.TextDecorations = TextDecorations.Strikethrough;
             fixClickArea.MouseLeave += (_, _) => origTextBlock.TextDecorations = null;
@@ -260,7 +283,9 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             });
         }
 
-        // Save permanently to custom words (Alt+L)
+        // Save permanently to custom words
+        string learnDisplay = sc.Display(sc.LearnWord);
+        string learnCompact = sc.Compact(sc.LearnWord);
         var keepChip = new Border
         {
             CornerRadius = new CornerRadius(5),
@@ -271,17 +296,22 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = WpfCursors.Hand,
-            ToolTip = "Save permanently to custom words (Alt+L)",
+            ToolTip = string.IsNullOrEmpty(learnDisplay)
+                ? "Save permanently to custom words"
+                : $"Save permanently to custom words ({learnDisplay})",
         };
         var keepRow = new StackPanel { Orientation = WpfOrientation.Horizontal };
-        keepRow.Children.Add(new TextBlock
+        if (!string.IsNullOrEmpty(learnCompact))
         {
-            Text = "Alt+L ",
-            FontSize = 9.5,
-            Foreground = _palette.TextMutedBrush,
-            FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
-            VerticalAlignment = VerticalAlignment.Center,
-        });
+            keepRow.Children.Add(new TextBlock
+            {
+                Text = learnCompact + " ",
+                FontSize = 9.5,
+                Foreground = _palette.TextMutedBrush,
+                FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
         keepRow.Children.Add(new TextBlock
         {
             Text = "Save",
@@ -300,7 +330,9 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
         };
         mainRow.Children.Add(keepChip);
 
-        // Dismiss popup & leave word unchanged for this session (Esc)
+        // Dismiss popup & leave word unchanged for this session
+        string dismissDisplay = sc.Display(sc.DismissPopup);
+        string dismissCompact = sc.Compact(sc.DismissPopup);
         var escChip = new Border
         {
             CornerRadius = new CornerRadius(5),
@@ -311,17 +343,22 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             Margin = new Thickness(5, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = WpfCursors.Hand,
-            ToolTip = "Dismiss and leave your word unchanged (Esc)",
+            ToolTip = string.IsNullOrEmpty(dismissDisplay)
+                ? "Dismiss and leave your word unchanged"
+                : $"Dismiss and leave your word unchanged ({dismissDisplay})",
         };
         var escRow = new StackPanel { Orientation = WpfOrientation.Horizontal };
-        escRow.Children.Add(new TextBlock
+        if (!string.IsNullOrEmpty(dismissCompact))
         {
-            Text = "Esc ",
-            FontSize = 9.5,
-            Foreground = _palette.TextMutedBrush,
-            FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
-            VerticalAlignment = VerticalAlignment.Center,
-        });
+            escRow.Children.Add(new TextBlock
+            {
+                Text = dismissCompact + " ",
+                FontSize = 9.5,
+                Foreground = _palette.TextMutedBrush,
+                FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
         escRow.Children.Add(new TextBlock
         {
             Text = "Ignore",
@@ -339,7 +376,7 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
         };
         mainRow.Children.Add(escChip);
 
-        var snoozeBtn = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _);
+        var snoozeBtn = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _, BuildSnoozeTooltip);
         snoozeBtn.Margin = new Thickness(6, 0, -4, 0);
         mainRow.Children.Add(snoozeBtn);
 

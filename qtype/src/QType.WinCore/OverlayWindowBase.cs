@@ -500,11 +500,12 @@ public abstract class OverlayWindowBase : Window
     }
 
     // Compact, zero-focus-steal "x" snooze button placed on overlays as a mouse alternative
-    // to double-Esc (temporarily snoozes qtype in the current app; Alt+Space wakes it back up).
+    // to double-Esc (temporarily snoozes qtype in the current app; Summon wakes it back up).
     protected static Border BuildSnoozeCloseButton(
         Func<ThemePalette> getPalette,
         Action onSnooze,
-        out TextBlock glyphLabel)
+        out TextBlock glyphLabel,
+        Func<string>? getTooltip = null)
     {
         var palette = getPalette();
         var txt = new TextBlock
@@ -527,7 +528,7 @@ public abstract class OverlayWindowBase : Window
             Background = MediaBrushes.Transparent,
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = System.Windows.Input.Cursors.Hand,
-            ToolTip = "Snooze in this app (Esc, Esc · Alt+Space to wake)",
+            ToolTip = getTooltip?.Invoke() ?? "Snooze in this app",
             Child = txt,
         };
 
@@ -536,6 +537,8 @@ public abstract class OverlayWindowBase : Window
             var p = getPalette();
             btn.Background = p.HoverBrush;
             txt.Foreground = p.TextStrongBrush;
+            if (getTooltip is not null)
+                btn.ToolTip = getTooltip();
         };
         btn.MouseLeave += (_, _) =>
         {

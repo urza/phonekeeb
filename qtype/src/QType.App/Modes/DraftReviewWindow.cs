@@ -78,6 +78,11 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
             if (!active)
                 _currentState = null;
         };
+        _coordinator.ShortcutsChanged += () =>
+        {
+            if (_currentState is not null && IsOverlayActive)
+                RenderState(_currentState);
+        };
 
         ApplyPalette(palette);
     }
@@ -86,6 +91,15 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
     {
         if (IsOverlayActive)
             PositionForCaret();
+    }
+
+    private string BuildSnoozeTooltip()
+    {
+        var sc = _coordinator.Shortcuts;
+        string wake = sc.Display(sc.SummonOverlay);
+        return string.IsNullOrEmpty(wake)
+            ? $"Snooze in this app ({sc.FormatSnoozeHint()})"
+            : $"Snooze in this app ({sc.FormatSnoozeHint()} · {wake} to wake)";
     }
 
     public void ApplyPalette(ThemePalette palette)
@@ -176,7 +190,7 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
             VerticalAlignment = VerticalAlignment.Center,
         });
 
-        var snoozeBtn = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _);
+        var snoozeBtn = BuildSnoozeCloseButton(() => _palette, () => _coordinator.SnoozeCurrentTargetApp(), out _, BuildSnoozeTooltip);
         snoozeBtn.Margin = new Thickness(8, 0, -4, 0);
 
         Grid.SetColumn(headerRow, 0);
@@ -186,6 +200,8 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
         _bodyStack.Children.Add(headerGrid);
 
         // 2. Issue rows (cap display at 6 rows so huge pastes never overflow screen)
+        var sc = _coordinator.Shortcuts;
+        string learnBadge = sc.Compact(sc.LearnWord);
         int displayCount = Math.Min(6, state.Issues.Count);
         for (int i = 0; i < displayCount; i++)
         {
@@ -203,6 +219,7 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
 
             if (issue.Candidates.Count > 0)
             {
+                string pickBadge = i < 8 ? sc.FormatQuickPickBadge(i + 1) : "";
                 var primaryBtn = new Border
                 {
                     CornerRadius = new CornerRadius(6),
@@ -212,14 +229,16 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
                     Padding = new Thickness(7, 2.5, 8, 2.5),
                     Margin = new Thickness(0, 0, 5, 0),
                     Cursor = WpfCursors.Hand,
-                    ToolTip = $"Click or press Alt+{i + 1} to fix just this word",
+                    ToolTip = string.IsNullOrEmpty(pickBadge)
+                        ? "Click to fix just this word"
+                        : $"Click or press {pickBadge} to fix just this word",
                 };
                 var pStack = new StackPanel { Orientation = WpfOrientation.Horizontal };
-                if (i < 8)
+                if (!string.IsNullOrEmpty(pickBadge))
                 {
                     pStack.Children.Add(new TextBlock
                     {
-                        Text = $"Alt+{i + 1} ",
+                        Text = pickBadge + " ",
                         FontSize = 9.5,
                         Foreground = _palette.TextMutedBrush,
                         FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
@@ -316,7 +335,7 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
 
             // Right-side "Save" button to permanently add legitimate new words to custom dictionary
             var keepBtn = BuildFooterActionButton(
-                i == 0 ? "Alt+L" : null,
+                i == 0 && !string.IsNullOrEmpty(learnBadge) ? learnBadge : null,
                 "Save",
                 accentColor: null,
                 onClick: () => _coordinator.KeepDraftIssueWord(issueIdx, releaseAltFirst: false));
@@ -357,9 +376,10 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
 
         if (fixableCount > 0)
         {
+            string fixAllKey = sc.Compact(sc.DraftFixAll);
             string fixLabel = fixableCount == 1 ? "Fix typo" : $"Fix all ({fixableCount})";
             var fixAllBtn = BuildFooterActionButton(
-                "Tab",
+                string.IsNullOrEmpty(fixAllKey) ? null : fixAllKey,
                 fixLabel,
                 accentColor: _palette.OkColor,
                 onClick: () => _coordinator.AcceptAllDraftFixes(releaseAltFirst: false));
@@ -369,8 +389,9 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
 
         if (state.TriggeredBySendGuard)
         {
+            string sendKey = sc.Compact(sc.DraftSendAnyway);
             var sendAnywayBtn = BuildFooterActionButton(
-                "Enter",
+                string.IsNullOrEmpty(sendKey) ? null : sendKey,
                 "Send as-is",
                 accentColor: accent,
                 onClick: () => _coordinator.SendDraftAnywayFromGuard());
@@ -378,8 +399,9 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
             footerWrap.Children.Add(sendAnywayBtn);
         }
 
+        string dismissKey = sc.Compact(sc.DismissPopup);
         var escBtn = BuildFooterActionButton(
-            "Esc",
+            string.IsNullOrEmpty(dismissKey) ? null : dismissKey,
             "Ignore",
             accentColor: null,
             onClick: () => _coordinator.CloseDraftReview(markReviewed: true, suppressIssuesForSession: true));

@@ -80,6 +80,7 @@ public static class Program
         draftReviewRef = draftReviewWindow;
 
         var settingsWindow = new SettingsWindow(settings, coordinator, palette);
+        var shortcutsWindow = new ShortcutsWindow(settings, coordinator, palette);
 
         IPrototypeWindow WindowFor(OverlayMode mode) => mode switch
         {
@@ -128,6 +129,7 @@ public static class Program
         {
             tray.SyncAll(settings);
             settingsWindow.SyncFromSettings();
+            shortcutsWindow.SyncFromSettings();
         }
 
         void ApplyMode(OverlayMode nextMode, bool showToast)
@@ -161,7 +163,7 @@ public static class Program
                 var accent = ModeAccent(nextMode);
                 OverlayWindowBase.ShowLaunchToast(
                     $"qtype · {ModeTitle(nextMode)}",
-                    ModeHint(nextMode),
+                    ModeHint(nextMode, settings.Shortcuts!),
                     palette,
                     MediaColor.FromRgb(accent.R, accent.G, accent.B));
             }
@@ -181,6 +183,7 @@ public static class Program
             draftReviewWindow.ApplyPalette(palette);
             caretPulseWindow.ApplyPalette(palette);
             settingsWindow.ApplyPalette(palette);
+            shortcutsWindow.ApplyPalette(palette);
             tray.SyncAll(settings);
         }
 
@@ -309,6 +312,7 @@ public static class Program
 
         // Tray bindings
         tray.OpenSettingsRequested += () => settingsWindow.ShowAndFocus();
+        tray.OpenShortcutsRequested += () => shortcutsWindow.ShowAndFocus();
         tray.ModeSelected += mode => ApplyMode(mode, showToast: true);
         tray.AppearanceChanged += ApplyAppearance;
         tray.SmartAutoSpaceChanged += ApplySmartAutoSpace;
@@ -342,6 +346,12 @@ public static class Program
         };
         settingsWindow.OpenDataFolderRequested += OpenPersonalFolder;
         settingsWindow.ReloadPersonalRequested += () => coordinator.ReloadPersonalModels();
+        settingsWindow.OpenShortcutsRequested += () => shortcutsWindow.ShowAndFocus();
+        shortcutsWindow.ShortcutsEdited += () =>
+        {
+            coordinator.SetShortcuts(settings.Shortcuts!);
+            SyncAllSettingViews();
+        };
 
         void ShutdownAll()
         {
@@ -354,6 +364,7 @@ public static class Program
                 try { lookbackWindow.Dismiss(); } catch { }
                 try { draftReviewWindow.Dismiss(); } catch { }
                 try { caretPulseWindow.Close(); } catch { }
+                try { shortcutsWindow.AllowCloseAndShutdown(); } catch { }
                 try { settingsWindow.AllowCloseAndShutdown(); } catch { }
                 try { coordinator.Dispose(); } catch { }
                 try { tray.Dispose(); } catch { }
@@ -376,9 +387,18 @@ public static class Program
             ApplyMode(settings.Mode, showToast: false);
             coordinator.Start();
             var accent = ModeAccent(settings.Mode);
+            var sc = settings.Shortcuts!;
+            var parts = new List<string>(4);
+            string setKey = sc.Display(sc.OpenSettings);
+            if (!string.IsNullOrEmpty(setKey)) parts.Add($"{setKey} Settings");
+            parts.Add($"{sc.FormatSnoozeHint()} or × snooze");
+            string sumKey = sc.Display(sc.SummonOverlay);
+            if (!string.IsNullOrEmpty(sumKey)) parts.Add($"{sumKey} summon");
+            string rstKey = sc.Display(sc.ResetContext);
+            if (!string.IsNullOrEmpty(rstKey)) parts.Add($"{rstKey} reset context");
             OverlayWindowBase.ShowLaunchToast(
                 $"qtype · {ModeTitle(settings.Mode)}",
-                "Ctrl+Shift+O Settings · Esc,Esc or × snooze · Alt+Space summon · Alt+Q reset context",
+                string.Join(" · ", parts),
                 palette,
                 MediaColor.FromRgb(accent.R, accent.G, accent.B));
         };
@@ -434,14 +454,23 @@ public static class Program
         _ => DrawingColor.FromArgb(124, 140, 255),
     };
 
-    internal static string ModeHint(OverlayMode mode) => mode switch
+    internal static string ModeHint(OverlayMode mode, ShortcutConfig? sc = null)
     {
-        OverlayMode.CaretPill => "Horizontal 5-chip pill following your text cursor",
-        OverlayMode.BottomDock => "Fixed 4x2 glass dock · Drag top bar to reposition",
-        OverlayMode.QuietWhisper => "Invisible while clean · Whispers on typos, diacritics & long words",
-        OverlayMode.PopupList => "Vertical caret list with diff highlight · Alt+↑↓ moves row",
-        _ => "",
-    };
+        if (mode == OverlayMode.PopupList)
+        {
+            string nav = sc?.FormatPopupNavCompact() ?? "Alt+↑↓";
+            return string.IsNullOrEmpty(nav)
+                ? "Vertical caret list with diff highlight"
+                : $"Vertical caret list with diff highlight · {nav} moves row";
+        }
+        return mode switch
+        {
+            OverlayMode.CaretPill => "Horizontal 5-chip pill following your text cursor",
+            OverlayMode.BottomDock => "Fixed 4x2 glass dock · Drag top bar to reposition",
+            OverlayMode.QuietWhisper => "Invisible while clean · Whispers on typos, diacritics & long words",
+            _ => "",
+        };
+    }
 }
 
 internal sealed class UnifiedTrayController : IDisposable
@@ -449,8 +478,12 @@ internal sealed class UnifiedTrayController : IDisposable
     private readonly AppSettings _settings;
     private readonly WinForms.NotifyIcon _notifyIcon;
     private readonly WinForms.ContextMenuStrip _menu;
+    private readonly WinForms.ToolStripMenuItem _openSettingsItem;
+    private readonly WinForms.ToolStripMenuItem _modeHeaderItem;
     private readonly WinForms.ToolStripMenuItem _statusItem;
     private readonly WinForms.ToolStripMenuItem _pauseItem;
+    private readonly WinForms.ToolStripMenuItem _summonItem;
+    private readonly WinForms.ToolStripMenuItem _resetCtxItem;
     private readonly WinForms.ToolStripMenuItem _snoozeAppItem;
     private readonly WinForms.ToolStripMenuItem _lastAppItem;
     private readonly WinForms.ToolStripMenuItem _smartSpaceItem;
@@ -464,6 +497,7 @@ internal sealed class UnifiedTrayController : IDisposable
     private readonly WinForms.ToolStripMenuItem _protoDraftItem;
     private readonly WinForms.ToolStripMenuItem _protoIdleDraftItem;
     private readonly WinForms.ToolStripMenuItem _protoSendGuardItem;
+    private readonly WinForms.ToolStripMenuItem _scanNowItem;
     private readonly WinForms.ToolStripMenuItem _protoPulseItem;
     private readonly WinForms.ToolStripMenuItem _protoTickItem;
 
@@ -481,6 +515,7 @@ internal sealed class UnifiedTrayController : IDisposable
     private bool _disposed;
 
     public event Action? OpenSettingsRequested;
+    public event Action? OpenShortcutsRequested;
     public event Action<OverlayMode>? ModeSelected;
     public event Action<ThemePreference, GlassLevel>? AppearanceChanged;
     public event Action<bool>? SmartAutoSpaceChanged;
@@ -506,17 +541,18 @@ internal sealed class UnifiedTrayController : IDisposable
         }
 
         _menu = new WinForms.ContextMenuStrip();
-        var openSettingsItem = new WinForms.ToolStripMenuItem("qtype settings & Typo Lab... (Ctrl+Shift+O)", null, (_, _) => OpenSettingsRequested?.Invoke())
+        _openSettingsItem = new WinForms.ToolStripMenuItem("qtype settings & Typo Lab...", null, (_, _) => OpenSettingsRequested?.Invoke())
         {
             Font = new Font("Segoe UI", 9f, System.Drawing.FontStyle.Bold),
         };
-        _menu.Items.Add(openSettingsItem);
+        _menu.Items.Add(_openSettingsItem);
+        _menu.Items.Add(new WinForms.ToolStripMenuItem("Keyboard shortcuts...", null, (_, _) => OpenShortcutsRequested?.Invoke()));
         _statusItem = new WinForms.ToolStripMenuItem($"Engine: {coordinator.EngineStatus}") { Enabled = false };
         _menu.Items.Add(_statusItem);
         _menu.Items.Add(new WinForms.ToolStripSeparator());
 
-        var modeHeader = new WinForms.ToolStripMenuItem("Display Style (Ctrl+Shift+M)") { Enabled = false };
-        _menu.Items.Add(modeHeader);
+        _modeHeaderItem = new WinForms.ToolStripMenuItem("Display Style") { Enabled = false };
+        _menu.Items.Add(_modeHeaderItem);
         AddModeItem(OverlayMode.CaretPill, "1 · Caret Pill (horizontal at cursor)");
         AddModeItem(OverlayMode.BottomDock, "2 · Bottom Dock (fixed 4x2 glass bar)");
         AddModeItem(OverlayMode.QuietWhisper, "3 · Quiet Whisper (invisible until needed)");
@@ -528,15 +564,15 @@ internal sealed class UnifiedTrayController : IDisposable
         var protoMenu = new WinForms.ToolStripMenuItem("Typo Prototypes (1-4)");
 
         _protoLookbackItem = MakeProtoMenuToggle(
-            "1 · Post-Space Lookback Whisper (Alt+Bksp fix, Alt+L keep)",
+            "1 · Post-Space Lookback Whisper",
             settings.ProtoLookbackWhisper,
             v => _settings.ProtoLookbackWhisper = v);
         _protoTwoTierItem = MakeProtoMenuToggle(
-            "2 · Two-Tier Space Auto-Fix (Backspace undo)",
+            "2 · Two-Tier Space Auto-Fix",
             settings.ProtoTwoTierAutoFix,
             v => _settings.ProtoTwoTierAutoFix = v);
         _protoDraftItem = MakeProtoMenuToggle(
-            "3a · Whole-Draft Check (Ctrl+Shift+K)",
+            "3a · Whole-Draft Check",
             settings.ProtoDraftReview,
             v => _settings.ProtoDraftReview = v);
         _protoIdleDraftItem = MakeProtoMenuToggle(
@@ -556,8 +592,8 @@ internal sealed class UnifiedTrayController : IDisposable
             settings.ProtoAudioTick,
             v => _settings.ProtoAudioTick = v);
 
-        var scanNowItem = new WinForms.ToolStripMenuItem(
-            "Scan current draft now (Ctrl+Shift+K)",
+        _scanNowItem = new WinForms.ToolStripMenuItem(
+            "Scan current draft now",
             null,
             (_, _) => coordinator.TriggerManualDraftScan());
 
@@ -568,7 +604,7 @@ internal sealed class UnifiedTrayController : IDisposable
             _protoDraftItem,
             _protoIdleDraftItem,
             _protoSendGuardItem,
-            scanNowItem,
+            _scanNowItem,
             new WinForms.ToolStripSeparator(),
             _protoPulseItem,
             _protoTickItem,
@@ -577,20 +613,20 @@ internal sealed class UnifiedTrayController : IDisposable
 
         _menu.Items.Add(new WinForms.ToolStripSeparator());
 
-        _pauseItem = new WinForms.ToolStripMenuItem($"Pause globally ({settings.Shortcuts!.ToggleGlobalPause})", null, (_, _) => coordinator.TogglePaused());
+        _pauseItem = new WinForms.ToolStripMenuItem("Pause globally", null, (_, _) => coordinator.TogglePaused());
         _menu.Items.Add(_pauseItem);
 
-        var summonItem = new WinForms.ToolStripMenuItem(
-            $"Summon / wake overlay ({settings.Shortcuts.SummonOverlay})",
+        _summonItem = new WinForms.ToolStripMenuItem(
+            "Summon / wake overlay",
             null,
             (_, _) => coordinator.SummonOverlayNow());
-        _menu.Items.Add(summonItem);
+        _menu.Items.Add(_summonItem);
 
-        var resetCtxItem = new WinForms.ToolStripMenuItem(
-            $"Reset typing context ({settings.Shortcuts.ResetContext})",
+        _resetCtxItem = new WinForms.ToolStripMenuItem(
+            "Reset typing context",
             null,
             (_, _) => coordinator.ResetContextNow());
-        _menu.Items.Add(resetCtxItem);
+        _menu.Items.Add(_resetCtxItem);
 
         _snoozeAppItem = new WinForms.ToolStripMenuItem("Snooze in last active app (Esc, Esc)", null, (_, _) => ToggleLastAppSnooze())
         {
@@ -712,15 +748,47 @@ internal sealed class UnifiedTrayController : IDisposable
         coordinator.PauseChanged += paused =>
         {
             _isPaused = paused;
-            _pauseItem.Text = paused
-                ? "Resume typing helper (Ctrl+Shift+Space)"
-                : "Pause globally (Ctrl+Shift+Space)";
+            RefreshShortcutMenuTexts();
             UpdateTrayIconAndTip();
         };
         coordinator.TargetAppStatusChanged += (proc, isExcluded) => RefreshLastAppItem(proc, isExcluded);
         coordinator.SnoozeStateChanged += () => RefreshLastAppItem(coordinator.LastTargetProcess, coordinator.IsProcessExcluded(coordinator.LastTargetProcess));
 
         SyncAll(settings);
+    }
+
+    private static string WithKey(string label, string? key) =>
+        string.IsNullOrEmpty(key) ? label : $"{label} ({key})";
+
+    private void RefreshShortcutMenuTexts()
+    {
+        _settings.EnsureInitialized();
+        var sc = _settings.Shortcuts!;
+        _openSettingsItem.Text = WithKey("qtype settings & Typo Lab...", sc.Display(sc.OpenSettings));
+        _modeHeaderItem.Text = WithKey("Display Style", sc.Display(sc.CycleDisplayMode));
+
+        string lbFix = sc.Compact(sc.LookbackFix);
+        string lbLearn = sc.Compact(sc.LearnWord);
+        var lbParts = new List<string>(2);
+        if (!string.IsNullOrEmpty(lbFix)) lbParts.Add($"{lbFix} fix");
+        if (!string.IsNullOrEmpty(lbLearn)) lbParts.Add($"{lbLearn} keep");
+        _protoLookbackItem.Text = lbParts.Count > 0
+            ? $"1 · Post-Space Lookback Whisper ({string.Join(", ", lbParts)})"
+            : "1 · Post-Space Lookback Whisper";
+
+        string undoKey = sc.Display(sc.UndoAutoFix);
+        _protoTwoTierItem.Text = string.IsNullOrEmpty(undoKey)
+            ? "2 · Two-Tier Space Auto-Fix"
+            : $"2 · Two-Tier Space Auto-Fix ({undoKey} undo)";
+
+        string scanKey = sc.Display(sc.ScanDraft);
+        _protoDraftItem.Text = WithKey("3a · Whole-Draft Check", scanKey);
+        _scanNowItem.Text = WithKey("Scan current draft now", scanKey);
+
+        string pauseKey = sc.Display(sc.ToggleGlobalPause);
+        _pauseItem.Text = WithKey(_isPaused ? "Resume typing helper" : "Pause globally", pauseKey);
+        _summonItem.Text = WithKey("Summon / wake overlay", sc.Display(sc.SummonOverlay));
+        _resetCtxItem.Text = WithKey("Reset typing context", sc.Display(sc.ResetContext));
     }
 
     private WinForms.ToolStripMenuItem MakeProtoMenuToggle(string label, bool initial, Action<bool> setter)
@@ -769,6 +837,7 @@ internal sealed class UnifiedTrayController : IDisposable
             _protoPulseItem.Checked = settings.ProtoCaretPulse;
             _protoTickItem.Checked = settings.ProtoAudioTick;
 
+            RefreshShortcutMenuTexts();
             RefreshLastAppItem(_coordinator.LastTargetProcess, _coordinator.IsProcessExcluded(_coordinator.LastTargetProcess));
             UpdateTrayIconAndTip();
         }
@@ -804,11 +873,16 @@ internal sealed class UnifiedTrayController : IDisposable
         bool isSnoozed = _coordinator.IsProcessSnoozed(proc, out var rem);
         int minsLeft = Math.Max(1, (int)Math.Ceiling(rem.TotalMinutes));
 
+        var sc = _settings.Shortcuts!;
+        string wakeKey = sc.Display(sc.SummonOverlay);
+        string snoozeHint = sc.FormatSnoozeHint();
         _snoozeAppItem.Enabled = !isExcluded;
         _snoozeAppItem.Checked = isSnoozed;
         _snoozeAppItem.Text = isSnoozed
-            ? $"Snoozed in \"{proc}\" ({minsLeft}m left · click or {_settings.Shortcuts!.SummonOverlay} to wake)"
-            : $"Snooze in \"{proc}\" ({_settings.Shortcuts!.SnoozeDurationMinutes}m · Esc, Esc or ×)";
+            ? (string.IsNullOrEmpty(wakeKey)
+                ? $"Snoozed in \"{proc}\" ({minsLeft}m left · click to wake)"
+                : $"Snoozed in \"{proc}\" ({minsLeft}m left · click or {wakeKey} to wake)")
+            : $"Snooze in \"{proc}\" ({sc.SnoozeDurationMinutes}m · {snoozeHint} or ×)";
 
         _lastAppItem.Enabled = true;
         _lastAppItem.Checked = isExcluded;
