@@ -19,6 +19,7 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Assets/qtype.png" LogicalName="QType.App.Assets.qtype.png" />
+    <EmbeddedResource Include="Assets/qtype.ico" LogicalName="QType.App.Assets.qtype.ico" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../QType.WinCore/QType.WinCore.csproj" />
