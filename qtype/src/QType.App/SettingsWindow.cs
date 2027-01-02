@@ -168,9 +168,10 @@ internal sealed class SettingsWindow : Window
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
         FontFamily = new MediaFontFamily("Segoe UI Variable Text, Segoe UI, Arial");
 
+        var windowIcon = AppIconAssets.LoadWpfWindowIcon();
+        if (windowIcon is not null)
+            Icon = windowIcon;
         var appIcon = AppIconAssets.LoadWpfIcon();
-        if (appIcon is not null)
-            Icon = appIcon;
 
         SourceInitialized += (_, _) =>
         {

@@ -10,16 +10,35 @@ namespace QType.App;
 internal static class AppIconAssets
 {
     private const string MasterPngResource = "QType.App.Assets.qtype.png";
+    private const string MultiSizeIcoResource = "QType.App.Assets.qtype.ico";
     private static BitmapSource? _cachedWpfIcon;
+    private static BitmapSource? _cachedWpfWindowIcon;
 
     internal static BitmapSource? LoadWpfIcon()
     {
         if (_cachedWpfIcon is not null)
             return _cachedWpfIcon;
 
+        _cachedWpfIcon = LoadWpfResource(MasterPngResource);
+        return _cachedWpfIcon;
+    }
+
+    // Load the multi-resolution .ico for Window.Icon so Windows picks the exact
+    // 16/20px titlebar and 24/32px taskbar frames instead of downscaling a single PNG.
+    internal static BitmapSource? LoadWpfWindowIcon()
+    {
+        if (_cachedWpfWindowIcon is not null)
+            return _cachedWpfWindowIcon;
+
+        _cachedWpfWindowIcon = LoadWpfResource(MultiSizeIcoResource) ?? LoadWpfIcon();
+        return _cachedWpfWindowIcon;
+    }
+
+    private static BitmapSource? LoadWpfResource(string resourceName)
+    {
         try
         {
-            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(MasterPngResource);
+            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName);
             if (stream is null)
                 return null;
 
@@ -30,7 +49,6 @@ internal static class AppIconAssets
                 BitmapCreateOptions.PreservePixelFormat,
                 BitmapCacheOption.OnLoad);
             frame.Freeze();
-            _cachedWpfIcon = frame;
             return frame;
         }
         catch
@@ -100,23 +118,24 @@ internal static class AppIconAssets
             g.FillEllipse(fallbackBrush, 2, 2, 28, 28);
         }
 
-        // Corner indicator pip: dark halo ring keeps the active mode color (or pause glyph)
-        // cleanly separated from the smoked-glass keycap on both dark and light taskbars.
+        // Top-right corner indicator pip keeps the Q tail at the bottom-right unobstructed,
+        // while the dark halo ring separates the active mode color (or pause glyph) on both
+        // dark and light taskbars.
         using var haloBrush = new SolidBrush(DrawingColor.FromArgb(245, 16, 18, 24));
-        g.FillEllipse(haloBrush, 19f, 19f, 12.5f, 12.5f);
+        g.FillEllipse(haloBrush, 19.5f, 0.5f, 12.0f, 12.0f);
 
         if (paused)
         {
             using var pausedPipBrush = new SolidBrush(DrawingColor.FromArgb(255, 122, 130, 146));
-            g.FillEllipse(pausedPipBrush, 20.5f, 20.5f, 9.5f, 9.5f);
+            g.FillEllipse(pausedPipBrush, 21.0f, 2.0f, 9.0f, 9.0f);
             using var barBrush = new SolidBrush(DrawingColor.FromArgb(255, 20, 22, 30));
-            g.FillRectangle(barBrush, 23.2f, 22.8f, 1.5f, 4.9f);
-            g.FillRectangle(barBrush, 25.8f, 22.8f, 1.5f, 4.9f);
+            g.FillRectangle(barBrush, 23.6f, 4.1f, 1.4f, 4.8f);
+            g.FillRectangle(barBrush, 26.0f, 4.1f, 1.4f, 4.8f);
         }
         else
         {
             using var pipBrush = new SolidBrush(accent);
-            g.FillEllipse(pipBrush, 20.8f, 20.8f, 8.9f, 8.9f);
+            g.FillEllipse(pipBrush, 21.2f, 2.2f, 8.6f, 8.6f);
         }
 
         IntPtr hIcon = bmp.GetHicon();

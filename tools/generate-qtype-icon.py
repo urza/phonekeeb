@@ -12,7 +12,7 @@
 import io
 import struct
 from pathlib import Path
-from PIL import Image, ImageEnhance, ImageFilter
+from PIL import Image, ImageFilter
 
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
@@ -28,55 +28,34 @@ def compose_frame(cropped: Image.Image, size: int) -> Image.Image:
     ss = max(size * 4, 256)
     canvas = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
 
-    # Small taskbar/tray/details-view sizes get tighter framing and extra
-    # contrast so the white Q legend and cyan switch core stay crisp.
-    if size <= 24:
+    # Small taskbar/tray/details-view sizes get tighter framing so the flat
+    # obsidian tile, cyan rim, and white Q maximize usable pixels at 16-32px.
+    if size <= 20:
+        fill = 0.98
+    elif size <= 24:
         fill = 0.96
     elif size <= 32:
         fill = 0.94
     else:
-        fill = 0.90
+        fill = 0.92
 
     scale = (ss * fill) / max(cw, ch)
     tw = max(1, int(round(cw * scale)))
     th = max(1, int(round(ch * scale)))
     key_img = cropped.resize((tw, th), Image.Resampling.LANCZOS)
 
-    if size <= 32:
-        r, g, b, a = key_img.split()
-        rgb = Image.merge("RGB", (r, g, b))
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.14 if size <= 20 else 1.08)
-        rgb = ImageEnhance.Brightness(rgb).enhance(1.08 if size <= 20 else 1.04)
-        r2, g2, b2 = rgb.split()
-        key_img = Image.merge("RGBA", (r2, g2, b2, a))
-
     ox = (ss - tw) // 2
-    oy = (ss - th) // 2 - (int(ss * 0.015) if size >= 40 else 0)
-
-    if size >= 40:
-        # Soft ground shadow helps the translucent glass rim stand out on
-        # light Windows Explorer backgrounds without muddying 16-32px icons.
-        ka = key_img.getchannel("A")
-        shadow_alpha = ka.point(lambda p: int(p * 0.38))
-        shadow = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-        shadow_layer = Image.new("RGBA", (tw, th), (6, 8, 14, 255))
-        shadow_layer.putalpha(shadow_alpha)
-        shadow.paste(shadow_layer, (ox, oy + int(ss * 0.022)))
-        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=ss * 0.022))
-        canvas = Image.alpha_composite(canvas, shadow)
-
-    key_layer = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-    key_layer.paste(key_img, (ox, oy))
-    canvas = Image.alpha_composite(canvas, key_layer)
+    oy = (ss - th) // 2
+    canvas.paste(key_img, (ox, oy), key_img)
 
     out = canvas.resize((size, size), Image.Resampling.LANCZOS)
-    if size <= 48:
+    if size <= 32:
         # Sharpen RGB channels only so the outer alpha silhouette stays smooth.
         r, g, b, a = out.split()
         rgb_out = Image.merge("RGB", (r, g, b)).filter(
             ImageFilter.UnsharpMask(
-                radius=0.8,
-                percent=85 if size <= 24 else 55,
+                radius=0.7,
+                percent=60 if size <= 20 else 40,
                 threshold=2,
             )
         )
