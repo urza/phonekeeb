@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Text;
+using QType.Engine;
 using WinForms = System.Windows.Forms;
 
 namespace QType.WinCore;
@@ -20,7 +21,10 @@ public sealed record CaretProbeResult(
     string? ContextBeforeCaret,
     IntPtr ForegroundHwnd,
     string ProcessName,
-    bool FocusElementChanged = false);
+    bool FocusElementChanged = false,
+    string? WordSuffixAfterCaret = null,
+    char? CharAfterWord = null,
+    bool HasTextAfterCaret = false);
 
 // Dedicated background worker for UI Automation + Win32 caret probing.
 // Never runs on the keyboard hook or UI thread so hung third-party apps
@@ -83,37 +87,53 @@ public sealed class CaretAndContextTracker : IDisposable
     // draft checks when TextSession's live buffer is empty (e.g. after clicking into existing text).
     public static string? TryReadFocusedDraftBeforeCaret(int maxChars = 600)
     {
+        var (before, _, _, _) = TryReadFocusedContextAroundCaret(maxBeforeChars: maxChars, maxAfterChars: 0);
+        return before;
+    }
+
+    // Best-effort read of both text before caret and any remaining word-tail immediately after caret
+    // (used on Alt+Space summon and rare <14ms race fallbacks when accepting a fix mid-word).
+    public static (string? BeforeCaret, string WordSuffixAfterCaret, char? CharAfterWord, bool HasTextAfterCaret)
+        TryReadFocusedContextAroundCaret(int maxBeforeChars = 160, int maxAfterChars = 48)
+    {
         try
         {
             IntPtr fg = Win32Interop.GetForegroundWindow();
             string proc = Win32Interop.GetForegroundProcessName(fg);
-            if (SensitiveProcesses.Contains(proc)) return null;
+            if (SensitiveProcesses.Contains(proc)) return (null, "", null, false);
 
             var focused = AutomationElement.FocusedElement;
-            if (focused is null) return null;
+            if (focused is null) return (null, "", null, false);
             if (focused.GetCurrentPropertyValue(AutomationElement.IsPasswordProperty, true) is bool pwd && pwd)
-                return null;
+                return (null, "", null, false);
 
             if (focused.TryGetCurrentPattern(TextPattern.Pattern, out object? patObj) && patObj is TextPattern tp)
             {
                 var ranges = tp.GetSelection();
                 if (ranges is { Length: > 0 })
                 {
-                    return TryExtractEditableTextBeforeCaret(
-                        focused,
-                        tp,
-                        ranges[0],
-                        docRange: null,
-                        caretRect: null,
-                        maxChars: maxChars);
+                    TextPatternRange sel = ranges[0];
+                    TextPatternRange? docRange = TryGetDocumentRange(tp);
+                    string? before = maxBeforeChars > 0
+                        ? TryExtractEditableTextBeforeCaret(focused, tp, sel, docRange, caretRect: null, maxChars: maxBeforeChars)
+                        : null;
+                    string suffix = "";
+                    char? charAfter = null;
+                    bool hasAfter = false;
+                    if (maxAfterChars > 0 && TryExtractEditableTextAfterCaret(focused, tp, sel, docRange, maxAfterChars, out string afterText))
+                    {
+                        (suffix, charAfter) = TextSession.ExtractWordSuffixAfterCaret(afterText);
+                        hasAfter = true;
+                    }
+                    return (before, suffix, charAfter, hasAfter);
                 }
             }
         }
         catch
         {
-            // UIA draft read is best-effort.
+            // UIA context read is best-effort.
         }
-        return null;
+        return (null, "", null, false);
     }
 
     private void WorkerLoop()
@@ -166,20 +186,30 @@ public sealed class CaretAndContextTracker : IDisposable
         {
             bool uiaPwd = false;
             string? uiaCtx = null;
-            TryProbeUia(includeContext, monitor, ref lastFocusKey, out _, out _, out _, out _, out uiaPwd, out uiaCtx, out bool focusChanged1);
+            TryProbeUia(
+                includeContext, monitor, ref lastFocusKey,
+                out _, out _, out _, out _,
+                out uiaPwd, out uiaCtx, out bool focusChanged1,
+                out string? suffix1, out char? charAfter1, out bool hasAfter1);
             return new CaretProbeResult(
                 !uiaPwd, wX, wY, wH, fallbackX, fallbackY,
                 monitor.Left, monitor.Top, monitor.Right, monitor.Bottom,
-                uiaPwd, uiaCtx, fg, procName, focusChanged1);
+                uiaPwd, uiaCtx, fg, procName, focusChanged1,
+                suffix1, charAfter1, hasAfter1);
         }
 
         // Tier 2: Windows UI Automation (Chrome, Edge, Discord, VS Code, Electron, Word, Win11 Notepad).
-        if (TryProbeUia(includeContext, monitor, ref lastFocusKey, out bool hasCaret, out double uX, out double uY, out double uH, out bool isUiaPwd, out string? ctx, out bool focusChanged2))
+        if (TryProbeUia(
+                includeContext, monitor, ref lastFocusKey,
+                out bool hasCaret, out double uX, out double uY, out double uH,
+                out bool isUiaPwd, out string? ctx, out bool focusChanged2,
+                out string? suffix2, out char? charAfter2, out bool hasAfter2))
         {
             return new CaretProbeResult(
                 hasCaret && !isUiaPwd, uX, uY, uH, fallbackX, fallbackY,
                 monitor.Left, monitor.Top, monitor.Right, monitor.Bottom,
-                isUiaPwd, ctx, fg, procName, focusChanged2);
+                isUiaPwd, ctx, fg, procName, focusChanged2,
+                suffix2, charAfter2, hasAfter2);
         }
 
         return new CaretProbeResult(
@@ -251,7 +281,10 @@ public sealed class CaretAndContextTracker : IDisposable
         out double height,
         out bool isPassword,
         out string? contextBefore,
-        out bool focusElementChanged)
+        out bool focusElementChanged,
+        out string? wordSuffixAfterCaret,
+        out char? charAfterWord,
+        out bool hasTextAfterCaret)
     {
         hasCaret = false;
         x = y = 0;
@@ -259,6 +292,9 @@ public sealed class CaretAndContextTracker : IDisposable
         isPassword = false;
         contextBefore = null;
         focusElementChanged = false;
+        wordSuffixAfterCaret = null;
+        charAfterWord = null;
+        hasTextAfterCaret = false;
 
         try
         {
@@ -346,6 +382,17 @@ public sealed class CaretAndContextTracker : IDisposable
                             docRange,
                             caretRect,
                             maxChars: 120);
+                    }
+
+                    // Always inspect the immediate editable text after the caret (strictly clamped
+                    // inside focused + DocumentRange) so accepting a fix inside an existing word
+                    // deletes the remaining suffix instead of leaving it behind.
+                    if (TryExtractEditableTextAfterCaret(focused, tp, sel, docRange, maxChars: 48, out string afterText))
+                    {
+                        var (suffix, nextChar) = TextSession.ExtractWordSuffixAfterCaret(afterText);
+                        wordSuffixAfterCaret = suffix;
+                        charAfterWord = nextChar;
+                        hasTextAfterCaret = true;
                     }
                 }
             }
@@ -461,6 +508,132 @@ public sealed class CaretAndContextTracker : IDisposable
         {
             return null;
         }
+    }
+
+    // Reads up to maxChars of editable text immediately after a collapsed caret, clamped strictly
+    // inside focused + DocumentRange so Chromium/Electron never walk into sibling DOM buttons
+    // or inline contenteditable="false" placeholders.
+    private static bool TryExtractEditableTextAfterCaret(
+        AutomationElement focused,
+        TextPattern tp,
+        TextPatternRange sel,
+        TextPatternRange? docRange,
+        int maxChars,
+        out string cleanedAfter)
+    {
+        cleanedAfter = "";
+        try
+        {
+            if (!string.IsNullOrEmpty(sel.GetText(4)))
+                return false;
+
+            if (focused.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+            {
+                try
+                {
+                    if (vp.Current.IsReadOnly)
+                        return false;
+
+                    string? val = vp.Current.Value;
+                    if (val is not null && StripInvisibleSentinels(val).AsSpan().Trim("\r\n").IsEmpty)
+                        return true;
+                }
+                catch
+                {
+                    // Continue with TextPattern checks if ValuePattern property retrieval fails.
+                }
+            }
+
+            if (IsRangeEntirelyReadOnly(sel))
+                return false;
+
+            docRange ??= TryGetDocumentRange(tp);
+
+            // Fast path for normal end-of-text typing: caret is already at DocumentRange end.
+            if (docRange is not null &&
+                sel.CompareEndpoints(TextPatternRangeEndpoint.End, docRange, TextPatternRangeEndpoint.End) >= 0)
+            {
+                return true;
+            }
+
+            var afterRange = sel.Clone();
+            if (afterRange.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, maxChars) == 0)
+                return true;
+
+            if (docRange is not null &&
+                afterRange.CompareEndpoints(TextPatternRangeEndpoint.End, docRange, TextPatternRangeEndpoint.End) > 0)
+            {
+                afterRange.MoveEndpointByRange(TextPatternRangeEndpoint.End, docRange, TextPatternRangeEndpoint.End);
+            }
+
+            if (!IsRangeInsideElement(afterRange, focused))
+            {
+                var clamped = TryClampForwardInsideFocused(sel, focused, maxChars);
+                if (clamped is null)
+                    return true;
+                afterRange = clamped;
+            }
+
+            if (afterRange.CompareEndpoints(TextPatternRangeEndpoint.End, sel, TextPatternRangeEndpoint.End) <= 0)
+                return true;
+
+            if (IsRangeEntirelyReadOnly(afterRange))
+                return true;
+
+            // Also reject if the very first character right after the caret is a read-only inline node.
+            var firstCharRange = sel.Clone();
+            if (firstCharRange.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1) > 0 &&
+                IsRangeEntirelyReadOnly(firstCharRange))
+            {
+                return true;
+            }
+
+            string raw = afterRange.GetText(maxChars + 16);
+            if (string.IsNullOrEmpty(raw))
+                return true;
+
+            cleanedAfter = StripInvisibleSentinels(raw).Replace("\r\n", "\n").Replace('\r', '\n');
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static TextPatternRange? TryClampForwardInsideFocused(
+        TextPatternRange sel,
+        AutomationElement focused,
+        int maxChars)
+    {
+        var probeOne = sel.Clone();
+        if (probeOne.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1) == 0 ||
+            !IsRangeInsideElement(probeOne, focused))
+        {
+            return null;
+        }
+
+        TextPatternRange best = probeOne;
+        int lo = 1;
+        int hi = Math.Max(1, maxChars);
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            var candidate = sel.Clone();
+            int moved = candidate.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, mid);
+            if (moved > 0 && IsRangeInsideElement(candidate, focused))
+            {
+                best = candidate;
+                lo = Math.Min(mid, moved);
+                if (moved < mid) break;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return best;
     }
 
     private static TextPatternRange? TryGetDocumentRange(TextPattern tp)

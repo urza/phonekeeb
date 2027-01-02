@@ -162,6 +162,11 @@ public sealed class TypingCoordinator : IDisposable
     private DraftReviewState? _activeDraftReview;
     private string _reviewedDraftSnapshot = "";
     private string _idleScannedSnapshot = "";
+    // Tracks any remaining word-tail immediately after the caret when the user clicked or
+    // arrowed into the middle of an existing word (e.g. "defini|tely go" -> "tely", ' ').
+    private string _wordSuffixAfterCaret = "";
+    private char? _charAfterWord;
+    private bool _afterCaretProbePending;
 
     private IntPtr _lastForegroundHwnd;
     private string _currentForegroundProcess = "";
@@ -387,6 +392,9 @@ public sealed class TypingCoordinator : IDisposable
         _engine.ResetNeuralCaches();
         _reviewedDraftSnapshot = "";
         _idleScannedSnapshot = "";
+        _wordSuffixAfterCaret = "";
+        _charAfterWord = null;
+        _afterCaretProbePending = false;
         _suppressedAutoFixWords.Clear();
         _selectedIndex = 0;
         ClearActiveLookback();
@@ -426,11 +434,17 @@ public sealed class TypingCoordinator : IDisposable
             wasSnoozed = true;
 
         _suppressNextExternalContextSync = false;
-        if (_session.BufferText.Length == 0)
+        var (uiaBefore, uiaSuffix, uiaCharAfter, hasAfter) =
+            CaretAndContextTracker.TryReadFocusedContextAroundCaret(
+                maxBeforeChars: _session.BufferText.Length == 0 ? 160 : 0,
+                maxAfterChars: 48);
+        if (_session.BufferText.Length == 0 && !string.IsNullOrEmpty(uiaBefore))
+            _session.SetBufferFromExternalContext(uiaBefore);
+        if (hasAfter)
         {
-            string? uiaBefore = CaretAndContextTracker.TryReadFocusedDraftBeforeCaret(160);
-            if (!string.IsNullOrEmpty(uiaBefore))
-                _session.SetBufferFromExternalContext(uiaBefore);
+            _wordSuffixAfterCaret = uiaSuffix;
+            _charAfterWord = uiaCharAfter;
+            _afterCaretProbePending = false;
         }
 
         _caretTracker.RequestProbe(includeContextSync: false);
@@ -590,6 +604,9 @@ public sealed class TypingCoordinator : IDisposable
         {
             _idleDraftScanTimer.Stop();
             _session.Clear();
+            _wordSuffixAfterCaret = "";
+            _charAfterWord = null;
+            _afterCaretProbePending = false;
             ClearActiveLookback();
             CloseDraftReview();
             ClearVolatileFlags();
@@ -770,6 +787,9 @@ public sealed class TypingCoordinator : IDisposable
         {
             _idleDraftScanTimer.Stop();
             _session.Clear();
+            _wordSuffixAfterCaret = "";
+            _charAfterWord = null;
+            _afterCaretProbePending = false;
             ClearActiveLookback();
             CloseDraftReview();
             ClearVolatileFlags();
@@ -863,6 +883,31 @@ public sealed class TypingCoordinator : IDisposable
                                   !word.Contains(' ') &&
                                   StringFolding.IsValidWord(word);
 
+        // If the user jumped into a word and accepted a fix before the 14ms background UIA probe
+        // returned, read the word suffix after the caret once right here so we never leave the old ending.
+        if (_afterCaretProbePending && parsed.Prefix.Length > 0)
+        {
+            var (_, liveSuffix, liveCharAfter, hasAfter) =
+                CaretAndContextTracker.TryReadFocusedContextAroundCaret(maxBeforeChars: 0, maxAfterChars: 48);
+            if (hasAfter)
+            {
+                _wordSuffixAfterCaret = liveSuffix;
+                _charAfterWord = liveCharAfter;
+            }
+            _afterCaretProbePending = false;
+        }
+
+        // Only forward-delete a trailing word suffix when the caret is actually inside a word
+        // (non-empty Prefix before caret); when inserting before a word ("hello |world"), leave "world" intact.
+        string suffixToDelete = parsed.Prefix.Length > 0 ? _wordSuffixAfterCaret : "";
+        int forwardDeletes = suffixToDelete.Length > 0
+            ? StringFolding.CountBackspaceUnits(suffixToDelete)
+            : 0;
+        char? effectiveCharAfter = parsed.Prefix.Length > 0
+            ? _charAfterWord
+            : (_wordSuffixAfterCaret.Length > 0 ? _wordSuffixAfterCaret[0] : _charAfterWord);
+        bool appendTrailingSpace = !TextSession.ShouldSuppressTrailingSpace(effectiveCharAfter);
+
         bool needLeadingSpace = parsed.Prefix.Length == 0 && TextSession.NeedsLeadingSpaceBeforeNextWord(parsed.TextBefore);
         string toInsert;
         int backspaces;
@@ -871,23 +916,25 @@ public sealed class TypingCoordinator : IDisposable
         {
             // When confirming an already-typed verbatim word via Alt+N, append the trailing space
             // directly instead of backspacing and retyping the identical letters.
-            toInsert = " ";
+            toInsert = appendTrailingSpace ? " " : "";
             backspaces = 0;
             deleteFromBuffer = 0;
         }
         else
         {
-            toInsert = (needLeadingSpace ? " " : "") + word + " ";
+            toInsert = (needLeadingSpace ? " " : "") + word + (appendTrailingSpace ? " " : "");
             backspaces = StringFolding.CountBackspaceUnits(parsed.Prefix);
             deleteFromBuffer = parsed.Prefix.Length;
         }
 
         _session.ApplyReplacementToBuffer(deleteFromBuffer, toInsert);
         _session.ClearAutoFix();
+        if (forwardDeletes > 0)
+            _wordSuffixAfterCaret = "";
         _selectedIndex = 0;
-        _autoSpacePending = _smartAutoSpaceSnap;
+        _autoSpacePending = appendTrailingSpace && _smartAutoSpaceSnap;
 
-        Win32Interop.SendTextReplacement(backspaces, toInsert, releaseAltFirst);
+        Win32Interop.SendTextReplacement(backspaces, toInsert, releaseAltFirst, forwardDeletes: forwardDeletes);
         SuggestionAccepted?.Invoke(word, index, false);
 
         if (shouldLearnUnknown && LearnPersonalWord(word, schedulePrediction: false))
@@ -1801,6 +1848,9 @@ public sealed class TypingCoordinator : IDisposable
         _session.Clear();
         _reviewedDraftSnapshot = "";
         _idleScannedSnapshot = "";
+        _wordSuffixAfterCaret = "";
+        _charAfterWord = null;
+        _afterCaretProbePending = true;
         ClearActiveLookback();
         CloseDraftReview();
         _selectedIndex = 0;
@@ -1838,6 +1888,9 @@ public sealed class TypingCoordinator : IDisposable
             _session.Clear();
             _reviewedDraftSnapshot = "";
             _idleScannedSnapshot = "";
+            _wordSuffixAfterCaret = "";
+            _charAfterWord = null;
+            _afterCaretProbePending = true;
             ClearActiveLookback();
             CloseDraftReview();
             _engine.ResetNeuralCaches();
@@ -1877,6 +1930,9 @@ public sealed class TypingCoordinator : IDisposable
                 _session.Clear();
                 _reviewedDraftSnapshot = "";
                 _idleScannedSnapshot = "";
+                _wordSuffixAfterCaret = "";
+                _charAfterWord = null;
+                _afterCaretProbePending = true;
                 ClearActiveLookback();
                 CloseDraftReview();
                 _selectedIndex = 0;
@@ -1898,6 +1954,9 @@ public sealed class TypingCoordinator : IDisposable
                 // Single Esc passed through to the app (e.g. closing an in-app search/reply bar): clear stale prefix.
                 _idleDraftScanTimer.Stop();
                 _session.Clear();
+                _wordSuffixAfterCaret = "";
+                _charAfterWord = null;
+                _afterCaretProbePending = true;
                 ClearActiveLookback();
                 _selectedIndex = 0;
                 ClearVolatileFlags();
@@ -1918,6 +1977,9 @@ public sealed class TypingCoordinator : IDisposable
                 _session.Clear();
                 _reviewedDraftSnapshot = "";
                 _idleScannedSnapshot = "";
+                _wordSuffixAfterCaret = "";
+                _charAfterWord = null;
+                _afterCaretProbePending = false;
                 ClearActiveLookback();
                 CloseDraftReview();
                 _selectedIndex = 0;
@@ -1937,6 +1999,9 @@ public sealed class TypingCoordinator : IDisposable
             case Win32Interop.VK_DELETE:
                 _idleDraftScanTimer.Stop();
                 _session.Clear();
+                _wordSuffixAfterCaret = "";
+                _charAfterWord = null;
+                _afterCaretProbePending = true;
                 ClearActiveLookback();
                 CloseDraftReview();
                 _selectedIndex = 0;
@@ -1947,6 +2012,9 @@ public sealed class TypingCoordinator : IDisposable
 
             case Win32Interop.VK_TAB:
                 _session.AppendChar('\t');
+                _wordSuffixAfterCaret = "";
+                _charAfterWord = null;
+                _afterCaretProbePending = false;
                 ClearActiveLookback();
                 _selectedIndex = 0;
                 DismissRequested?.Invoke();
@@ -2137,6 +2205,9 @@ public sealed class TypingCoordinator : IDisposable
         {
             _idleDraftScanTimer.Stop();
             _session.Clear();
+            _wordSuffixAfterCaret = "";
+            _charAfterWord = null;
+            _afterCaretProbePending = false;
             ClearActiveLookback();
             CloseDraftReview();
             ClearVolatileFlags();
@@ -2152,8 +2223,21 @@ public sealed class TypingCoordinator : IDisposable
             _session.Clear();
             _reviewedDraftSnapshot = "";
             _idleScannedSnapshot = "";
+            _wordSuffixAfterCaret = "";
+            _charAfterWord = null;
             ClearActiveLookback();
             CloseDraftReview();
+        }
+
+        if (probe.HasTextAfterCaret)
+        {
+            _wordSuffixAfterCaret = probe.WordSuffixAfterCaret ?? "";
+            _charAfterWord = probe.CharAfterWord;
+            _afterCaretProbePending = false;
+        }
+        else if (_afterCaretProbePending)
+        {
+            _afterCaretProbePending = false;
         }
 
         if (!_suppressNextExternalContextSync &&
@@ -2208,8 +2292,9 @@ public sealed class TypingCoordinator : IDisposable
         string fullBuffer = _session.BufferText;
         string reviewedSnap = _reviewedDraftSnapshot;
         int limit = _predictionLimit;
-        bool useTwoTier = _protoTwoTierAutoFix;
-        bool useLegacyAutoFix = _autoFixOnSpace;
+        bool hasSuffixAfterCaret = _wordSuffixAfterCaret.Length > 0;
+        bool useTwoTier = _protoTwoTierAutoFix && !hasSuffixAfterCaret;
+        bool useLegacyAutoFix = _autoFixOnSpace && !hasSuffixAfterCaret;
         bool checkDraft = _protoChatSendGuard || _protoDraftReview;
         long gen = Interlocked.Increment(ref _predictGeneration);
 

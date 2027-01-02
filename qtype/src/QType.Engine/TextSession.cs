@@ -328,6 +328,56 @@ public sealed class TextSession
         return new ParsedContext(prefix, prev, prev2, recent, start, textBefore, replaceStart, isTechnical);
     }
 
+    // Extracts any contiguous word-tail immediately to the right of the caret (when the user
+    // clicked or arrowed into the middle of an existing word, e.g. "defini|tely go" -> ("tely", ' ')),
+    // plus the first non-word character following that tail. Apostrophes and hyphens are included
+    // only when followed by a letter so closing quotes/dashes stay untouched.
+    public static (string WordSuffix, char? CharAfterWord) ExtractWordSuffixAfterCaret(string? textAfterCaret)
+    {
+        if (string.IsNullOrEmpty(textAfterCaret))
+            return ("", null);
+
+        int i = 0;
+        int len = textAfterCaret.Length;
+        while (i < len)
+        {
+            char c = textAfterCaret[i];
+            if (char.IsLetter(c))
+            {
+                i++;
+                continue;
+            }
+            if ((c is '\'' or '\u2019' or '-') && i + 1 < len && char.IsLetter(textAfterCaret[i + 1]))
+            {
+                i++;
+                continue;
+            }
+            break;
+        }
+
+        // Guard against long opaque blobs/tokens that aren't normal words.
+        if (i > 32)
+            return ("", null);
+
+        string suffix = i > 0 ? textAfterCaret[..i] : "";
+        char? nextChar = i < len ? textAfterCaret[i] : null;
+        return (suffix, nextChar);
+    }
+
+    // Avoid inserting a duplicate space or putting a space before existing punctuation/closing quotes
+    // when accepting a fix in the middle of existing text (e.g. "defini|tely go" -> "definitely| go",
+    // "defini|tely." -> "definitely|.").
+    public static bool ShouldSuppressTrailingSpace(char? charAfterWord)
+    {
+        if (charAfterWord is not char c)
+            return false;
+        if (char.IsWhiteSpace(c))
+            return true;
+        return c is ',' or '.' or ';' or ':' or '!' or '?'
+            or ')' or ']' or '}'
+            or '"' or '\'' or '\u201D' or '\u201C' or '\u2019' or '\u00BB' or '`';
+    }
+
     public static bool IsAutoSpaceSnapPunctuation(char c) =>
         c is ',' or '.' or ';' or '!' or '?' or ')' or ']' or '}' or '\u201D' or '\u00BB';
 

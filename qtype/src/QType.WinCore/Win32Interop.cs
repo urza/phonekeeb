@@ -361,9 +361,14 @@ public static class Win32Interop
         return ("", false);
     }
 
-    public static void SendTextReplacement(int backspaces, string text, bool releaseAltFirst, bool restoreAltAfter = false)
+    public static void SendTextReplacement(
+        int backspaces,
+        string text,
+        bool releaseAltFirst,
+        bool restoreAltAfter = false,
+        int forwardDeletes = 0)
     {
-        var inputs = new List<INPUT>(backspaces * 2 + text.Length * 2 + 12);
+        var inputs = new List<INPUT>((backspaces + forwardDeletes) * 2 + text.Length * 2 + 12);
 
         void AddVk(ushort vk, bool keyUp)
         {
@@ -432,10 +437,10 @@ public static class Win32Interop
         }
 
         // If Shift is physically held (for example snapping '?' or '!' over an auto-space),
-        // briefly release Shift around VK_BACK so every app treats it as plain Backspace,
-        // then restore Shift immediately so chained shifted keys like '?!' still work.
-        bool lShiftHeld = backspaces > 0 && IsKeyDown(VK_LSHIFT);
-        bool rShiftHeld = backspaces > 0 && IsKeyDown(VK_RSHIFT);
+        // briefly release Shift around VK_BACK / VK_DELETE so every app treats them as plain
+        // delete keys (and never as Shift+Delete Cut), then restore Shift immediately.
+        bool lShiftHeld = (backspaces > 0 || forwardDeletes > 0) && IsKeyDown(VK_LSHIFT);
+        bool rShiftHeld = (backspaces > 0 || forwardDeletes > 0) && IsKeyDown(VK_RSHIFT);
         if (lShiftHeld) AddVk(VK_LSHIFT, keyUp: true);
         if (rShiftHeld) AddVk(VK_RSHIFT, keyUp: true);
 
@@ -443,6 +448,12 @@ public static class Win32Interop
         {
             AddVk(VK_BACK, keyUp: false);
             AddVk(VK_BACK, keyUp: true);
+        }
+
+        for (int i = 0; i < forwardDeletes; i++)
+        {
+            AddVk(VK_DELETE, keyUp: false);
+            AddVk(VK_DELETE, keyUp: true);
         }
 
         foreach (char ch in text)
