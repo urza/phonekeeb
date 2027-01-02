@@ -12,10 +12,12 @@ using WpfOrientation = System.Windows.Controls.Orientation;
 namespace QType.App.Modes;
 
 // Prototype 1 floating post-space Lookback card (plus feedback toasts across all modes).
-// Anchors above the caret line by default so it never collides with Caret Pill or Popup List below the caret.
+// Anchors above the caret line by default, and automatically stacks clear of the active
+// suggestion box whenever both overlays are visible near a screen edge.
 internal sealed class LookbackWhisperWindow : OverlayWindowBase
 {
     private readonly TypingCoordinator _coordinator;
+    private readonly Func<DipRect?>? _getPrimaryObstacleRect;
     private ThemePalette _palette;
     private CaretProbeResult? _lastProbe;
     private LookbackTypoState? _currentState;
@@ -28,9 +30,13 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
     private readonly StackPanel _bodyStack;
     private readonly DispatcherTimer _toastTimer;
 
-    public LookbackWhisperWindow(TypingCoordinator coordinator, ThemePalette palette)
+    public LookbackWhisperWindow(
+        TypingCoordinator coordinator,
+        ThemePalette palette,
+        Func<DipRect?>? getPrimaryObstacleRect = null)
     {
         _coordinator = coordinator;
+        _getPrimaryObstacleRect = getPrimaryObstacleRect;
         _palette = palette;
 
         EnableAutoDimAndHide = true;
@@ -84,7 +90,23 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
             }
         };
 
+        OverlayActiveChanged += active =>
+        {
+            if (!active)
+            {
+                _toastTimer.Stop();
+                _currentToast = null;
+                _currentState = null;
+            }
+        };
+
         ApplyPalette(palette);
+    }
+
+    public void ReconcilePosition()
+    {
+        if (IsOverlayActive)
+            PositionAboveCaretOrFallback();
     }
 
     public void ApplyPalette(ThemePalette palette)
@@ -438,35 +460,11 @@ internal sealed class LookbackWhisperWindow : OverlayWindowBase
 
     private void PositionAboveCaretOrFallback()
     {
-        UpdateLayout();
-        if (_lastProbe is { HasCaret: true } probe)
-        {
-            var (scaleX, scaleY) = Win32Interop.GetDpiScaleForPhysicalPoint((int)probe.CaretXpx, (int)probe.CaretYpx);
-            double monLeft = probe.MonitorLeftPx / scaleX;
-            double monTop = probe.MonitorTopPx / scaleY;
-            double monRight = probe.MonitorRightPx / scaleX;
-            double monBottom = probe.MonitorBottomPx / scaleY;
-
-            double cardW = Math.Max(110, ActualWidth - ShadowMarginLeft - ShadowMarginRight);
-            double cardH = Math.Max(32, ActualHeight - ShadowMarginTop - ShadowMarginBottom);
-
-            double caretX = probe.CaretXpx / scaleX;
-            double caretY = probe.CaretYpx / scaleY;
-            double caretH = Math.Max(14, probe.CaretHeightPx / scaleY);
-
-            // Prefer sitting above the line so Caret Pill / Popup List below the caret stays completely clear.
-            double desiredLeft = caretX - 16;
-            double desiredTop = caretY - cardH - 10;
-            if (desiredTop < monTop + 10)
-                desiredTop = caretY + caretH + 54;
-
-            double clampedLeft = Math.Clamp(desiredLeft, monLeft + 10, Math.Max(monLeft + 10, monRight - cardW - 10));
-            double clampedTop = Math.Clamp(desiredTop, monTop + 10, Math.Max(monTop + 10, monBottom - cardH - 10));
-            SetTargetPosition(clampedLeft - ShadowMarginLeft, clampedTop - ShadowMarginTop);
-        }
-        else
-        {
-            PositionAtDockAnchor(_lastProbe, topEdge: true, immediate: true);
-        }
+        PositionSecondaryAvoidingObstacle(
+            _lastProbe,
+            _getPrimaryObstacleRect?.Invoke(),
+            minCardW: 110,
+            minCardH: 32,
+            gapDip: 8);
     }
 }

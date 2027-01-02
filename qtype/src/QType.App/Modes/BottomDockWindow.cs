@@ -566,7 +566,9 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
             };
             kbdBadge.Child = new TextBlock
             {
-                Text = isTop ? (isActionable ? "Tab" : "✓") : $"Alt+{i + 1}",
+                Text = isTop
+                    ? (isActionable ? "Tab" : "✓")
+                    : (isActionable ? $"Alt+{i + 1}" : "✓"),
                 FontSize = 9.5,
                 FontWeight = FontWeights.SemiBold,
                 FontFamily = new MediaFontFamily("Consolas, Cascadia Mono, Segoe UI"),
@@ -660,6 +662,7 @@ internal sealed class BottomDockWindow : OverlayWindowBase, IPrototypeWindow
         Left = _dragStartLeft + (current.X - _dragStartScreen.X) / scaleX;
         Top = _dragStartTop + (current.Y - _dragStartScreen.Y) / scaleY;
         _customPosition = true;
+        SyncTargetPositionFromCurrent();
     }
 
     private void OnHeaderMouseUp(object sender, MouseButtonEventArgs e)
