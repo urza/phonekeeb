@@ -70,8 +70,11 @@ public static class Program
         var whisperWindow = new QuietWhisperWindow(coordinator, palette, settings.WhisperCompletions);
         var popupListWindow = new PopupListWindow(coordinator, palette);
 
-        var lookbackWindow = new LookbackWhisperWindow(coordinator, palette);
-        var draftReviewWindow = new DraftReviewWindow(coordinator, palette);
+        DipRect? GetActivePrimaryRectDip() =>
+            (activeWindow as OverlayWindowBase)?.GetTargetCardRectDip();
+
+        var lookbackWindow = new LookbackWhisperWindow(coordinator, palette, GetActivePrimaryRectDip);
+        var draftReviewWindow = new DraftReviewWindow(coordinator, palette, GetActivePrimaryRectDip);
         var caretPulseWindow = new CaretPulseWindow(palette);
         lookbackRef = lookbackWindow;
         draftReviewRef = draftReviewWindow;
@@ -87,18 +90,29 @@ public static class Program
             _ => pillWindow,
         };
 
-        void HookVisibility(IPrototypeWindow w)
+        void HookPrimaryWindow(OverlayWindowBase w)
         {
-            w.VisibilityChanged += vis =>
+            if (w is IPrototypeWindow proto)
+            {
+                proto.VisibilityChanged += vis =>
+                {
+                    if (ReferenceEquals(w, activeWindow))
+                        coordinator.SetOverlayVisible(vis);
+                };
+            }
+            w.LayoutTargetChanged += () =>
             {
                 if (ReferenceEquals(w, activeWindow))
-                    coordinator.SetOverlayVisible(vis);
+                {
+                    lookbackWindow.ReconcilePosition();
+                    draftReviewWindow.ReconcilePosition();
+                }
             };
         }
-        HookVisibility(pillWindow);
-        HookVisibility(dockWindow);
-        HookVisibility(whisperWindow);
-        HookVisibility(popupListWindow);
+        HookPrimaryWindow(pillWindow);
+        HookPrimaryWindow(dockWindow);
+        HookPrimaryWindow(whisperWindow);
+        HookPrimaryWindow(popupListWindow);
         lookbackWindow.OverlayActiveChanged += active =>
         {
             if (!active) coordinator.NotifyLookbackWindowHidden();
@@ -136,6 +150,9 @@ public static class Program
                 newDock.SetAppSuppressed(coordinator.IsCurrentAppExcluded || coordinator.IsCurrentAppSnoozed);
                 newDock.ActivateMode(coordinator.LatestCaret);
             }
+
+            lookbackWindow.ReconcilePosition();
+            draftReviewWindow.ReconcilePosition();
 
             SyncAllSettingViews();
 
@@ -252,7 +269,14 @@ public static class Program
         coordinator.SelectionChanged += idx => activeWindow?.OnSelectionChanged(idx);
         coordinator.DismissRequested += () => activeWindow?.Dismiss();
 
-        coordinator.LookbackChanged += state => lookbackWindow.UpdateLookback(state);
+        coordinator.LookbackChanged += state =>
+        {
+            // When Lookback becomes actionable (e.g. after reverting Space auto-fix), clear any
+            // non-actionable QuietWhisper feedback toast so only the actionable card shows.
+            if (state is not null)
+                whisperWindow.DismissFeedbackToast();
+            lookbackWindow.UpdateLookback(state);
+        };
         coordinator.DraftReviewChanged += state => draftReviewWindow.UpdateDraftState(state);
         coordinator.UnknownWordCommitted += _ => caretPulseWindow.TriggerPulse(coordinator.LatestCaret);
         coordinator.ActiveTargetSuppressedChanged += suppressed => dockWindow.SetAppSuppressed(suppressed);

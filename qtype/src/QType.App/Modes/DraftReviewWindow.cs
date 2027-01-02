@@ -17,6 +17,7 @@ namespace QType.App.Modes;
 internal sealed class DraftReviewWindow : OverlayWindowBase
 {
     private readonly TypingCoordinator _coordinator;
+    private readonly Func<DipRect?>? _getPrimaryObstacleRect;
     private ThemePalette _palette;
     private CaretProbeResult? _lastProbe;
     private DraftReviewState? _currentState;
@@ -27,9 +28,13 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
     private readonly Border _accentRail;
     private readonly StackPanel _bodyStack;
 
-    public DraftReviewWindow(TypingCoordinator coordinator, ThemePalette palette)
+    public DraftReviewWindow(
+        TypingCoordinator coordinator,
+        ThemePalette palette,
+        Func<DipRect?>? getPrimaryObstacleRect = null)
     {
         _coordinator = coordinator;
+        _getPrimaryObstacleRect = getPrimaryObstacleRect;
         _palette = palette;
 
         EnableAutoDimAndHide = true;
@@ -68,7 +73,19 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
             out _surfaceBorder,
             out _specularLine);
 
+        OverlayActiveChanged += active =>
+        {
+            if (!active)
+                _currentState = null;
+        };
+
         ApplyPalette(palette);
+    }
+
+    public void ReconcilePosition()
+    {
+        if (IsOverlayActive)
+            PositionForCaret();
     }
 
     public void ApplyPalette(ThemePalette palette)
@@ -432,10 +449,11 @@ internal sealed class DraftReviewWindow : OverlayWindowBase
 
     private void PositionForCaret()
     {
-        UpdateLayout();
-        if (_lastProbe is not null)
-            PositionNearCaret(_lastProbe, gapDip: 10, preferCenterHorizontally: false);
-        else
-            PositionAtDockAnchor(null, topEdge: false, immediate: true);
+        PositionNearCaretAvoidingObstacle(
+            _lastProbe,
+            _getPrimaryObstacleRect?.Invoke(),
+            gapDip: 10,
+            minCardW: 290,
+            minCardH: 80);
     }
 }

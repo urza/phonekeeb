@@ -977,12 +977,14 @@ public sealed class TypingCoordinator : IDisposable
 
     public void NotifyLookbackWindowHidden()
     {
+        _activeLookback = null;
         _lookbackActive = false;
         _lookbackHasFix = false;
     }
 
     public void NotifyDraftReviewWindowHidden()
     {
+        _activeDraftReview = null;
         _draftReviewVisible = false;
         _draftIssueCount = 0;
     }
@@ -1093,7 +1095,9 @@ public sealed class TypingCoordinator : IDisposable
         if (idx < 0) return false;
 
         string tail = buf[(idx + lb.OriginalWord.Length)..];
-        if (tail.Length > MaxLookbackTrailingChars || tail.Contains('\n') || tail.Contains('\t'))
+        // Require at least one trailing character (space/punctuation); if the user backspaced
+        // back into the flagged word itself, the live suggestion box owns it instead of Lookback.
+        if (tail.Length == 0 || tail.Length > MaxLookbackTrailingChars || tail.Contains('\n') || tail.Contains('\t'))
             return false;
 
         wordStart = idx;
@@ -1209,9 +1213,15 @@ public sealed class TypingCoordinator : IDisposable
 
     private void OpenDraftReview(DraftReviewState state)
     {
+        // Draft Review owns Tab / Alt+1..8 / Alt+L / Esc while open, so neither the suggestion
+        // box nor Lookback is actionable; cancel any in-flight prediction and dismiss them both.
+        Interlocked.Increment(ref _predictGeneration);
         _activeDraftReview = state;
         _draftReviewVisible = true;
         _draftIssueCount = state.Issues.Count;
+        ClearActiveLookback();
+        ClearVolatileFlags();
+        DismissRequested?.Invoke();
         DraftReviewChanged?.Invoke(state);
         _caretTracker.RequestProbe(includeContextSync: false);
     }
@@ -1336,13 +1346,12 @@ public sealed class TypingCoordinator : IDisposable
                 $"{targetIssue.OriginalWord} -> {chosenWord}",
                 state.TriggeredBySendGuard ? "Press Enter to send" : "All typos resolved",
                 IsPositive: true));
+            SchedulePrediction();
         }
         else
         {
             OpenDraftReview(new DraftReviewState(updatedDraft, remaining, state.TriggeredBySendGuard));
         }
-
-        SchedulePrediction();
     }
 
     public void KeepDraftIssueWord(int issueIndex, bool releaseAltFirst = false)
@@ -1354,7 +1363,7 @@ public sealed class TypingCoordinator : IDisposable
             Win32Interop.MaskAltMenuActivation(releaseAlt: true);
 
         string word = state.Issues[issueIndex].OriginalWord;
-        LearnPersonalWord(word);
+        LearnPersonalWord(word, schedulePrediction: false);
 
         string updatedDraft = _session.BufferText;
         var remaining = _engine.ScanDraft(updatedDraft, includeTrailingPartialWord: true);
@@ -1366,6 +1375,7 @@ public sealed class TypingCoordinator : IDisposable
                 word,
                 "Draft is now clean",
                 IsPositive: true));
+            SchedulePrediction();
         }
         else
         {
@@ -2192,7 +2202,7 @@ public sealed class TypingCoordinator : IDisposable
 
     private void SchedulePrediction(bool forceReveal = false)
     {
-        if (_paused || _isPassword || _isExcludedApp || _isSnoozedApp || (_emojiMode && !forceReveal)) return;
+        if (_paused || _isPassword || _isExcludedApp || _isSnoozedApp || _draftReviewVisible || (_emojiMode && !forceReveal)) return;
         if (forceReveal) _emojiMode = false;
         var parsed = _session.ParseCurrent();
         string fullBuffer = _session.BufferText;
@@ -2251,7 +2261,7 @@ public sealed class TypingCoordinator : IDisposable
 
             _dispatcher.BeginInvoke(() =>
             {
-                if (Volatile.Read(ref _predictGeneration) != gen || _paused || _isPassword || _isExcludedApp || _isSnoozedApp || (_emojiMode && !forceReveal)) return;
+                if (Volatile.Read(ref _predictGeneration) != gen || _paused || _isPassword || _isExcludedApp || _isSnoozedApp || _draftReviewVisible || (_emojiMode && !forceReveal)) return;
                 _currentSnapshot = snap;
                 if (_selectedIndex >= snap.Items.Count) _selectedIndex = 0;
                 _spaceAutoFixPending = canAutoFix;

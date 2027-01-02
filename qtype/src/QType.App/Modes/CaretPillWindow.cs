@@ -268,7 +268,9 @@ internal sealed class CaretPillWindow : OverlayWindowBase, IPrototypeWindow
 
             // Never display "Tab" when chip #0 is already identical to the typed prefix;
             // show a quiet "✓" instead so the badge always matches actual Tab interception.
-            string keyText = isTop ? (isActionable ? "Tab" : "✓") : $"Alt+{i + 1}";
+            string keyText = isTop
+                ? (isActionable ? "Tab" : "✓")
+                : (isActionable ? $"Alt+{i + 1}" : "✓");
             var keyBadge = new Border
             {
                 CornerRadius = new CornerRadius(4),

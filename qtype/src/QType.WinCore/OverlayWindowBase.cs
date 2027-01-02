@@ -20,6 +20,8 @@ public abstract class OverlayWindowBase : Window
     private IntPtr _hwnd;
     private double _targetLeft;
     private double _targetTop;
+    private double _lastCardWidth;
+    private double _lastCardHeight;
     private bool _hasTargetPosition;
     private bool _isShown;
     private bool _isDimmed;
@@ -39,8 +41,11 @@ public abstract class OverlayWindowBase : Window
     protected TimeSpan HideDelay { get; set; } = TimeSpan.FromSeconds(14.0);
     protected bool IsPositionedAboveCaret { get; private set; }
 
-    public bool IsOverlayActive => _isShown && Opacity > 0.05;
+    // Reflects logical visibility immediately on ShowOverlay/HideOverlay (not gated on the 110ms fade-in
+    // opacity ramp) so caret updates and sibling overlap avoidance never miss a newly shown card.
+    public bool IsOverlayActive => _isShown;
     public event Action<bool>? OverlayActiveChanged;
+    public event Action? LayoutTargetChanged;
 
     protected OverlayWindowBase()
     {
@@ -119,6 +124,51 @@ public abstract class OverlayWindowBase : Window
         return pxX >= rect.Left && pxX <= rect.Right && pxY >= rect.Top && pxY <= rect.Bottom;
     }
 
+    public DipRect? GetTargetCardRectDip()
+    {
+        if (!_isShown) return null;
+        double left = (_hasTargetPosition ? _targetLeft : Left) + ShadowMarginLeft;
+        double top = (_hasTargetPosition ? _targetTop : Top) + ShadowMarginTop;
+        double w = _lastCardWidth;
+        double h = _lastCardHeight;
+        if (w <= 0 || h <= 0)
+            (w, h) = GetVisualCardSize(80, 32);
+        return new DipRect(left, top, w, h);
+    }
+
+    protected (double CardWidth, double CardHeight) GetVisualCardSize(double minW = 80, double minH = 32)
+    {
+        UpdateLayout();
+        double totalW = ActualWidth;
+        double totalH = ActualHeight;
+
+        // Before first Show(), ActualWidth/ActualHeight can still be 0 even after UpdateLayout();
+        // measuring the root Content directly yields the exact card dimensions for first-frame placement.
+        if ((!IsVisible || totalW <= ShadowMarginLeft + ShadowMarginRight || totalH <= ShadowMarginTop + ShadowMarginBottom) &&
+            Content is UIElement content)
+        {
+            content.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            if (content.DesiredSize.Width > totalW) totalW = content.DesiredSize.Width;
+            if (content.DesiredSize.Height > totalH) totalH = content.DesiredSize.Height;
+        }
+
+        double cardW = Math.Max(minW, totalW - ShadowMarginLeft - ShadowMarginRight);
+        double cardH = Math.Max(minH, totalH - ShadowMarginTop - ShadowMarginBottom);
+        _lastCardWidth = cardW;
+        _lastCardHeight = cardH;
+        return (cardW, cardH);
+    }
+
+    protected void SyncTargetPositionFromCurrent()
+    {
+        _targetLeft = Left;
+        _targetTop = Top;
+        _hasTargetPosition = true;
+        _ = GetVisualCardSize(80, 32);
+        if (_isShown)
+            LayoutTargetChanged?.Invoke();
+    }
+
     public void ShowOverlay()
     {
         if (!IsVisible) Show();
@@ -128,18 +178,25 @@ public abstract class OverlayWindowBase : Window
         Win32Interop.SetClickThrough(_hwnd, false);
         AnimateOpacity(ActiveOpacity, 110);
         ResetIdleTimers();
-        if (!wasShown) OverlayActiveChanged?.Invoke(true);
+        if (!wasShown)
+        {
+            OverlayActiveChanged?.Invoke(true);
+            LayoutTargetChanged?.Invoke();
+        }
     }
 
     public void ShowGhostOverlay(double ghostOpacity)
     {
         if (!IsVisible) Show();
+        bool wasShown = _isShown;
         _isShown = true;
         _isDimmed = true;
         Win32Interop.SetClickThrough(_hwnd, false);
         AnimateOpacity(ghostOpacity, 300);
         // Ghost idle dock must not intercept Tab or Esc while resting.
         OverlayActiveChanged?.Invoke(false);
+        if (!wasShown)
+            LayoutTargetChanged?.Invoke();
     }
 
     public void HideOverlay()
@@ -151,7 +208,11 @@ public abstract class OverlayWindowBase : Window
         _hideTimer.Stop();
         Win32Interop.SetClickThrough(_hwnd, true);
         AnimateOpacity(0.0, 150);
-        if (wasShown) OverlayActiveChanged?.Invoke(false);
+        if (wasShown)
+        {
+            OverlayActiveChanged?.Invoke(false);
+            LayoutTargetChanged?.Invoke();
+        }
     }
 
     public void ResetIdleTimers()
@@ -184,13 +245,18 @@ public abstract class OverlayWindowBase : Window
 
     protected void SetTargetPosition(double leftDip, double topDip, bool immediate = false)
     {
+        bool moved = !_hasTargetPosition ||
+                     Math.Abs(leftDip - _targetLeft) >= 0.5 ||
+                     Math.Abs(topDip - _targetTop) >= 0.5;
         _targetLeft = leftDip;
         _targetTop = topDip;
         if (immediate || !_hasTargetPosition || Opacity < 0.05)
         {
+            _lerpTimer.Stop();
             Left = leftDip;
             Top = topDip;
             _hasTargetPosition = true;
+            if (_isShown && moved) LayoutTargetChanged?.Invoke();
             return;
         }
 
@@ -199,12 +265,15 @@ public abstract class OverlayWindowBase : Window
         double dist = double.Hypot(leftDip - Left, topDip - Top);
         if (dist > 340)
         {
+            _lerpTimer.Stop();
             Left = leftDip;
             Top = topDip;
+            if (_isShown && moved) LayoutTargetChanged?.Invoke();
             return;
         }
 
-        if (!_lerpTimer.IsEnabled) _lerpTimer.Start();
+        if (moved && !_lerpTimer.IsEnabled) _lerpTimer.Start();
+        if (_isShown && moved) LayoutTargetChanged?.Invoke();
     }
 
     private void StepPositionLerp()
@@ -233,8 +302,10 @@ public abstract class OverlayWindowBase : Window
         double monRight = probe.MonitorRightPx / scaleX;
         double monBottom = probe.MonitorBottomPx / scaleY;
 
-        double cardW = Math.Max(80, ActualWidth - ShadowMarginLeft - ShadowMarginRight);
-        double cardH = Math.Max(34, ActualHeight - ShadowMarginTop - ShadowMarginBottom);
+        double prevW = _lastCardWidth;
+        double prevH = _lastCardHeight;
+        var (cardW, cardH) = GetVisualCardSize(80, 34);
+        bool sizeChanged = Math.Abs(cardW - prevW) >= 0.5 || Math.Abs(cardH - prevH) >= 0.5;
 
         double desiredCardLeft;
         double desiredCardTop;
@@ -267,8 +338,86 @@ public abstract class OverlayWindowBase : Window
         double clampedCardLeft = Math.Clamp(desiredCardLeft, monLeft + 10, Math.Max(monLeft + 10, monRight - cardW - 10));
         double clampedCardTop = Math.Clamp(desiredCardTop, monTop + 10, Math.Max(monTop + 10, monBottom - cardH - 10));
 
+        double prevTargetLeft = _targetLeft;
+        double prevTargetTop = _targetTop;
         SetTargetPosition(clampedCardLeft - ShadowMarginLeft, clampedCardTop - ShadowMarginTop);
+        if (_isShown && sizeChanged &&
+            Math.Abs(_targetLeft - prevTargetLeft) < 0.5 &&
+            Math.Abs(_targetTop - prevTargetTop) < 0.5)
+        {
+            LayoutTargetChanged?.Invoke();
+        }
         return positionedAbove;
+    }
+
+    protected void PositionSecondaryAvoidingObstacle(
+        CaretProbeResult? probe,
+        DipRect? obstacleRect,
+        double minCardW = 110,
+        double minCardH = 32,
+        double gapDip = 8)
+    {
+        var (cardW, cardH) = GetVisualCardSize(minCardW, minCardH);
+        var (workArea, caretRect) = ResolveWorkAreaAndCaretDip(probe);
+        var (cardLeft, cardTop) = OverlayPlacement.ComputeSecondaryPlacement(
+            workArea,
+            cardW,
+            cardH,
+            caretRect,
+            obstacleRect,
+            edgeMargin: 10.0,
+            gap: gapDip);
+        SetTargetPosition(cardLeft - ShadowMarginLeft, cardTop - ShadowMarginTop, immediate: probe is null);
+    }
+
+    protected bool PositionNearCaretAvoidingObstacle(
+        CaretProbeResult? probe,
+        DipRect? obstacleRect,
+        double gapDip = 10,
+        double minCardW = 290,
+        double minCardH = 80)
+    {
+        var (cardW, cardH) = GetVisualCardSize(minCardW, minCardH);
+        var (workArea, caretRect) = ResolveWorkAreaAndCaretDip(probe);
+        var (cardLeft, cardTop, above) = OverlayPlacement.ComputePrimaryPlacement(
+            workArea,
+            cardW,
+            cardH,
+            caretRect,
+            obstacleRect,
+            gap: gapDip,
+            edgeMargin: 10.0);
+        IsPositionedAboveCaret = above;
+        SetTargetPosition(cardLeft - ShadowMarginLeft, cardTop - ShadowMarginTop, immediate: probe is null);
+        return above;
+    }
+
+    private static (DipRect WorkArea, DipRect? CaretRect) ResolveWorkAreaAndCaretDip(CaretProbeResult? probe)
+    {
+        if (probe is not null)
+        {
+            double refPxX = probe.HasCaret ? probe.CaretXpx : (probe.MonitorLeftPx + probe.MonitorRightPx) / 2.0;
+            double refPxY = probe.HasCaret ? probe.CaretYpx : (probe.MonitorTopPx + probe.MonitorBottomPx) / 2.0;
+            var (scaleX, scaleY) = Win32Interop.GetDpiScaleForPhysicalPoint((int)refPxX, (int)refPxY);
+
+            double monLeft = probe.MonitorLeftPx / scaleX;
+            double monTop = probe.MonitorTopPx / scaleY;
+            double monRight = probe.MonitorRightPx / scaleX;
+            double monBottom = probe.MonitorBottomPx / scaleY;
+            var workArea = new DipRect(monLeft, monTop, Math.Max(200, monRight - monLeft), Math.Max(200, monBottom - monTop));
+
+            DipRect? caretRect = probe.HasCaret
+                ? new DipRect(
+                    probe.CaretXpx / scaleX,
+                    probe.CaretYpx / scaleY,
+                    2.0,
+                    Math.Max(14.0, probe.CaretHeightPx / scaleY))
+                : null;
+            return (workArea, caretRect);
+        }
+
+        var wa = SystemParameters.WorkArea;
+        return (new DipRect(wa.Left, wa.Top, Math.Max(200, wa.Width), Math.Max(200, wa.Height)), null);
     }
 
     protected void PositionAtDockAnchor(CaretProbeResult? probe, bool topEdge, bool immediate = false)
@@ -287,8 +436,7 @@ public abstract class OverlayWindowBase : Window
         double monRight = monRightPx / scaleX;
         double monBottom = monBottomPx / scaleY;
 
-        double cardW = Math.Max(320, ActualWidth - ShadowMarginLeft - ShadowMarginRight);
-        double cardH = Math.Max(64, ActualHeight - ShadowMarginTop - ShadowMarginBottom);
+        var (cardW, cardH) = GetVisualCardSize(320, 64);
 
         double cardLeft = (monLeft + monRight - cardW) / 2.0;
         double cardTop = topEdge ? monTop + 14 : monBottom - cardH - 16;

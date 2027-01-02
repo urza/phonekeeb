@@ -167,6 +167,12 @@ internal sealed class QuietWhisperWindow : OverlayWindowBase, IPrototypeWindow
         HideOverlay();
     }
 
+    public void DismissFeedbackToast()
+    {
+        if (_showingFeedbackToast)
+            Dismiss();
+    }
+
     private bool ShouldWhisper(SuggestionSnapshot snapshot)
     {
         if (snapshot.TopKind == SuggestionKind.Emoji && snapshot.HasSuggestions)
